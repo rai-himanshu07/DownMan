@@ -19,6 +19,7 @@ mod routing;
 mod scheduler;
 mod search;
 mod settings;
+mod site_jobs;
 mod state_db;
 mod subscriptions;
 mod task_utils;
@@ -94,6 +95,7 @@ use routing::{is_known_ytdlp_host, is_stream_manifest, route_from_media_evidence
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use settings::{download_dir, legacy_state_dir, load_download_dir, set_download_dir, state_dir};
+use site_jobs::{site_cancelled, site_jobs, site_processes, update_site_job};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -114,9 +116,6 @@ use url_utils::{
 };
 
 static ARIA2: OnceCell<Aria2> = OnceCell::new();
-static SITE_JOBS: OnceCell<Mutex<Vec<Value>>> = OnceCell::new();
-static SITE_PROCESSES: OnceCell<Mutex<HashMap<String, u32>>> = OnceCell::new();
-static SITE_CANCELLED: OnceCell<Mutex<HashSet<String>>> = OnceCell::new();
 static AUTH_TRANSFERS: OnceCell<Mutex<HashMap<String, AuthTransferControl>>> = OnceCell::new();
 static PENDING_AUTH_TRANSFERS: OnceCell<Mutex<HashMap<String, PreparedAuthenticatedTransfer>>> =
     OnceCell::new();
@@ -1574,18 +1573,6 @@ fn import_browser_file(
     Ok(imported.gid)
 }
 
-fn site_jobs() -> &'static Mutex<Vec<Value>> {
-    SITE_JOBS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn site_processes() -> &'static Mutex<HashMap<String, u32>> {
-    SITE_PROCESSES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn site_cancelled() -> &'static Mutex<HashSet<String>> {
-    SITE_CANCELLED.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
 fn signal_site_process(id: &str, signal: &str) -> Result<(), String> {
     if let Some(control) = auth_transfers()
         .lock()
@@ -1647,16 +1634,6 @@ fn now_ms() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
-}
-
-fn update_site_job<F: FnOnce(&mut Value)>(id: &str, f: F) {
-    if let Ok(mut jobs) = site_jobs().lock()
-        && let Some(j) = jobs
-            .iter_mut()
-            .find(|j| j.get("gid").and_then(|g| g.as_str()) == Some(id))
-    {
-        f(j);
-    }
 }
 
 /// User data dir where the in-app updater installs a fresh yt-dlp:
