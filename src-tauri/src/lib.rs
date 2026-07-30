@@ -15,6 +15,7 @@ mod download_meta;
 mod download_queues;
 mod file_naming;
 mod history;
+mod job_policy;
 mod media_jobs;
 mod media_policy;
 mod media_progress;
@@ -84,9 +85,11 @@ use download_files::{
     clear_download_cache, delete_task_files, is_gone, move_file, no_organize, organize_file,
     rename_file, retry_filename,
 };
+#[cfg(test)]
+use download_meta::DlMeta;
 use download_meta::{
-    DlMeta, attach_profile_snapshot, dl_meta, get_dl_meta, load_dl_meta, mark_download_added,
-    save_dl_meta, set_dl_meta,
+    attach_profile_snapshot, dl_meta, get_dl_meta, load_dl_meta, mark_download_added, save_dl_meta,
+    set_dl_meta,
 };
 #[cfg(test)]
 use download_queues::normalize_queue_memberships;
@@ -107,6 +110,10 @@ use history::{
     load_history_limit, load_lifetime_stats, record_history as persist_history_record,
     remove_from_history, reset_lifetime_stats_state, save_history, set_history_limit,
     take_history_value,
+};
+use job_policy::{
+    direct_media_retry_options, job_policy_clear, job_policy_get, job_policy_set,
+    profile_from_value, resolve_download_profile, transfer_job_metadata,
 };
 use media_jobs::{
     MediaRuntime, start_media_candidates as start_media_candidate_jobs,
@@ -192,8 +199,6 @@ static LIMIT_VAL: OnceCell<Mutex<String>> = OnceCell::new();
 static TRAY_LIMIT: OnceCell<tauri::menu::CheckMenuItem<tauri::Wry>> = OnceCell::new();
 /// Collection inspector session -> currently running media job (one at a time).
 static COLLECTION_ACTIVE_JOBS: OnceCell<Mutex<HashMap<String, String>>> = OnceCell::new();
-/// Authentication secrets are intentionally memory-only and disappear on restart.
-static JOB_PASSWORDS: OnceCell<Mutex<HashMap<String, String>>> = OnceCell::new();
 
 fn limit_val() -> &'static Mutex<String> {
     LIMIT_VAL.get_or_init(|| Mutex::new("1M".into()))
@@ -205,10 +210,6 @@ fn aux_processes() -> &'static Mutex<HashSet<u32>> {
 
 fn collection_active_jobs() -> &'static Mutex<HashMap<String, String>> {
     COLLECTION_ACTIVE_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn job_passwords() -> &'static Mutex<HashMap<String, String>> {
-    JOB_PASSWORDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[tauri::command]
@@ -357,209 +358,6 @@ async fn import_urls(urls: Vec<String>, options: Value) -> Result<Value, String>
 // ---- Per-download persistent metadata (checksum + on-complete) ----
 // Stored in .downman-dlmeta.json as { gid: { "checksum": "sha256=...",
 // "verify": "ok"|"fail"|"pending"|"", "oncomplete_action": "...", "oncomplete_cmd": "..." } }
-
-fn transfer_job_metadata(old_gid: &str, new_gid: &str) {
-    let mut changed = false;
-    if let Ok(mut metadata) = dl_meta().lock()
-        && let Some(existing) = metadata.remove(old_gid)
-    {
-        metadata.insert(new_gid.to_string(), existing);
-        changed = true;
-    }
-    if let Ok(mut passwords) = job_passwords().lock()
-        && let Some(password) = passwords.remove(old_gid)
-    {
-        passwords.insert(new_gid.to_string(), password);
-    }
-    let scheduler_owned = scheduler_paused()
-        .lock()
-        .map(|mut paused| {
-            let owned = paused.remove(old_gid);
-            if owned {
-                paused.insert(new_gid.to_string());
-            }
-            owned
-        })
-        .unwrap_or(false);
-    if scheduler_owned && let Ok(mut metadata) = dl_meta().lock() {
-        metadata
-            .entry(new_gid.to_string())
-            .or_default()
-            .scheduler_paused = true;
-        changed = true;
-    }
-    if changed {
-        save_dl_meta();
-    }
-}
-
-fn direct_media_retry_options(gid: &str, task: &Value) -> Option<MediaDownloadOptions> {
-    let (context, profile) = dl_meta().lock().ok().and_then(|metadata| {
-        let entry = metadata.get(gid)?;
-        Some((
-            entry.direct_media_retry.clone()?,
-            entry.profile_snapshot.clone()?,
-        ))
-    })?;
-    let out_dir = task
-        .get("dir")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(String::from);
-    let out_name = task
-        .get("files")
-        .and_then(|files| files.get(0))
-        .and_then(|file| file.get("path"))
-        .and_then(Value::as_str)
-        .and_then(|path| std::path::Path::new(path).file_name())
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .map(String::from);
-    Some(MediaDownloadOptions {
-        format: context.format,
-        referer: context.referer,
-        cookies: context.cookies_browser,
-        subs: context.subs,
-        sponsorblock: context.sponsorblock,
-        out_dir,
-        out_name,
-        elem: None,
-        paused: false,
-        profile,
-    })
-}
-
-fn resolve_download_profile(id: Option<&str>) -> Result<DownloadProfile, String> {
-    let profile = if let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) {
-        profiles::get(&state_dir(), id)?
-            .ok_or_else(|| "download profile does not exist".to_string())?
-    } else {
-        profiles::active(&state_dir())?
-    };
-    media_policy::ensure_valid(&profile)?;
-    Ok(profile)
-}
-
-fn profile_from_value(value: Option<&Value>) -> Result<DownloadProfile, String> {
-    match value {
-        Some(value) if !value.is_null() => serde_json::from_value(value.clone())
-            .map_err(|error| format!("invalid download profile snapshot: {error}")),
-        _ => resolve_download_profile(None),
-    }
-}
-
-#[tauri::command]
-fn job_policy_get(gid: String) -> DlMeta {
-    get_dl_meta(gid)
-}
-
-#[tauri::command]
-async fn job_policy_set(
-    gid: String,
-    mut schedule: scheduler::JobSchedule,
-    mut network_override: scheduler::NetworkOverride,
-    password: Option<String>,
-) -> Result<DlMeta, String> {
-    if gid.trim().is_empty() {
-        return Err("download id is required".into());
-    }
-    scheduler::normalize_job(&mut schedule)?;
-    scheduler::normalize_network(&mut network_override)?;
-    if let Some(password) = password.as_deref().filter(|value| !value.is_empty())
-        && let Ok(mut passwords) = job_passwords().lock()
-    {
-        passwords.insert(gid.clone(), password.to_string());
-    }
-    network_override.has_password = job_passwords()
-        .lock()
-        .map(|passwords| passwords.contains_key(&gid))
-        .unwrap_or(false);
-    {
-        let mut metadata = dl_meta().lock().map_err(|_| "job metadata unavailable")?;
-        let entry = metadata.entry(gid.clone()).or_default();
-        entry.schedule = schedule;
-        entry.network_override = network_override.clone();
-    }
-    save_dl_meta();
-    if !gid.starts_with("site-") {
-        let mut options = serde_json::Map::new();
-        let active_password = job_passwords()
-            .lock()
-            .ok()
-            .and_then(|passwords| passwords.get(&gid).cloned());
-        scheduler::apply_aria2_options(&network_override, active_password.as_deref(), &mut options);
-        if !options.is_empty() {
-            client()?
-                .change_option(&gid, Value::Object(options))
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-    }
-    Ok(get_dl_meta(gid))
-}
-
-#[tauri::command]
-async fn job_policy_clear(gid: String) -> Result<DlMeta, String> {
-    let profile = dl_meta().lock().ok().and_then(|metadata| {
-        metadata
-            .get(&gid)
-            .and_then(|entry| entry.profile_snapshot.clone())
-    });
-    {
-        let mut metadata = dl_meta().lock().map_err(|_| "job metadata unavailable")?;
-        let entry = metadata.entry(gid.clone()).or_default();
-        entry.schedule = scheduler::JobSchedule::default();
-        entry.network_override = scheduler::NetworkOverride::default();
-    }
-    if let Ok(mut passwords) = job_passwords().lock() {
-        passwords.remove(&gid);
-    }
-    save_dl_meta();
-    if !gid.starts_with("site-") {
-        let mut options = serde_json::Map::new();
-        if let Some(profile) = profile {
-            media_policy::apply_aria2_options(&profile, &mut options, &download_dir());
-        }
-        options.insert(
-            "max-download-limit".into(),
-            json!(
-                options
-                    .get("max-download-limit")
-                    .and_then(Value::as_str)
-                    .unwrap_or("0")
-            ),
-        );
-        options.insert(
-            "all-proxy".into(),
-            json!(
-                options
-                    .get("all-proxy")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-            ),
-        );
-        options.insert(
-            "user-agent".into(),
-            json!(
-                options
-                    .get("user-agent")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-            ),
-        );
-        options.insert(
-            "header".into(),
-            options.get("header").cloned().unwrap_or_else(|| json!([])),
-        );
-        options.insert("http-user".into(), json!(""));
-        options.insert("http-passwd".into(), json!(""));
-        client()?
-            .change_option(&gid, Value::Object(options))
-            .await
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(get_dl_meta(gid))
-}
 
 fn run_on_complete(gid: &str, path: &str, name: &str) {
     completion_actions::run_on_complete(gid, path, name, notify, reveal_completed, open_completed);
