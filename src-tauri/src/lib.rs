@@ -27,6 +27,7 @@ mod settings;
 mod site_jobs;
 mod state_db;
 mod subscriptions;
+mod system;
 mod task_utils;
 mod trackers;
 mod updater;
@@ -133,6 +134,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use system::{find_binary as which, set_auto_extract, set_av_scan};
 use task_utils::{is_superseded, task_name, url_of_task};
 use tauri::Manager;
 use trackers::{
@@ -159,10 +161,6 @@ static ASK_BEFORE: AtomicBool = AtomicBool::new(true);
 static ORGANIZE: AtomicBool = AtomicBool::new(true);
 /// Power off the machine once every download has finished.
 static SHUTDOWN_WHEN_DONE: AtomicBool = AtomicBool::new(false);
-/// Scan finished files with clamscan (if installed).
-static AV_SCAN: AtomicBool = AtomicBool::new(false);
-/// Auto-extract finished archives into a subfolder.
-static AUTO_EXTRACT: AtomicBool = AtomicBool::new(false);
 /// URLs whose downloads came from the Site Grabber (kept out of the main lists).
 static GRABBED: OnceCell<Mutex<Value>> = OnceCell::new();
 /// A pending "open the Site Grabber for this URL" request from the extension.
@@ -4406,11 +4404,6 @@ fn set_shutdown_when_done(enable: bool) {
     SHUTDOWN_WHEN_DONE.store(enable, Ordering::Relaxed);
 }
 
-#[tauri::command]
-fn set_av_scan(enable: bool) {
-    AV_SCAN.store(enable, Ordering::Relaxed);
-}
-
 // ---- Download confirmation (P1 polish) ----
 
 #[tauri::command]
@@ -4769,44 +4762,7 @@ fn notify(title: &str, body: &str) {
 
 /// Best-effort virus scan of a finished file via clamscan.
 fn av_scan_path(path: &str) {
-    if !AV_SCAN.load(Ordering::Relaxed) || path.is_empty() {
-        return;
-    }
-    if which("clamscan").is_none() {
-        return;
-    }
-    let p = path.to_string();
-    std::thread::spawn(move || {
-        if let Ok(out) = Command::new("clamscan")
-            .arg("--no-summary")
-            .arg("-i")
-            .arg(&p)
-            .output()
-        {
-            // clamscan exits 1 when an infection is found.
-            if out.status.code() == Some(1) {
-                let name = std::path::Path::new(&p)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&p);
-                notify(
-                    "⚠ Threat detected",
-                    &format!("{name} was flagged by ClamAV"),
-                );
-            }
-        }
-    });
-}
-
-fn which(bin: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let cand = dir.join(bin);
-        if cand.is_file() {
-            return Some(cand.display().to_string());
-        }
-    }
-    None
+    system::av_scan_path(path, notify);
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -6025,103 +5981,8 @@ async fn grabber_download(id: String, urls: Vec<String>) -> Result<Value, String
 
 // ===================== Phase 7: archive extract + remote web UI =====================
 
-fn unique_dir(parent: &std::path::Path, stem: &str) -> std::path::PathBuf {
-    let mut d = parent.join(stem);
-    let mut n = 1;
-    while d.exists() {
-        d = parent.join(format!("{stem} ({n})"));
-        n += 1;
-    }
-    d
-}
-
-fn extract_archive(path: &str, lname: &str, dest: &std::path::Path) -> bool {
-    std::fs::create_dir_all(dest).ok();
-    let dest_s = dest.display().to_string();
-    let run = |bin: &str, args: &[&str]| {
-        Command::new(bin)
-            .args(args)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    };
-    if lname.ends_with(".zip") {
-        if which("unzip").is_some() {
-            return run("unzip", &["-o", path, "-d", &dest_s]);
-        }
-        if which("7z").is_some() {
-            return run("7z", &["x", "-y", &format!("-o{dest_s}"), path]);
-        }
-    } else if lname.ends_with(".rar") {
-        if which("unrar").is_some() {
-            return run("unrar", &["x", "-o+", path, &format!("{dest_s}/")]);
-        }
-        if which("7z").is_some() {
-            return run("7z", &["x", "-y", &format!("-o{dest_s}"), path]);
-        }
-    } else if lname.ends_with(".7z") {
-        if which("7z").is_some() {
-            return run("7z", &["x", "-y", &format!("-o{dest_s}"), path]);
-        }
-    } else if (lname.ends_with(".tar.gz")
-        || lname.ends_with(".tgz")
-        || lname.ends_with(".tar.xz")
-        || lname.ends_with(".tar.bz2")
-        || lname.ends_with(".tar"))
-        && which("tar").is_some()
-    {
-        return run("tar", &["xf", path, "-C", &dest_s]);
-    }
-    false
-}
-
 fn maybe_extract(path: &str) {
-    if !AUTO_EXTRACT.load(Ordering::Relaxed) {
-        return;
-    }
-    let p = std::path::PathBuf::from(path);
-    let lname = p
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let is_archive = [
-        ".zip", ".rar", ".7z", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar",
-    ]
-    .iter()
-    .any(|e| lname.ends_with(e));
-    if !is_archive {
-        return;
-    }
-    let parent = match p.parent() {
-        Some(d) => d.to_path_buf(),
-        None => return,
-    };
-    let mut stem = p
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("archive")
-        .to_string();
-    if let Some(s) = stem.strip_suffix(".tar") {
-        stem = s.to_string();
-    }
-    let dest = unique_dir(&parent, &stem);
-    let path_s = path.to_string();
-    std::thread::spawn(move || {
-        if extract_archive(&path_s, &lname, &dest) {
-            let label = dest
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("archive")
-                .to_string();
-            notify("✓ Extracted", &label);
-        }
-    });
-}
-
-#[tauri::command]
-fn set_auto_extract(enable: bool) {
-    AUTO_EXTRACT.store(enable, Ordering::Relaxed);
+    system::maybe_extract(path, notify);
 }
 
 #[tauri::command]
