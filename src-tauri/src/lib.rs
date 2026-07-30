@@ -2316,6 +2316,91 @@ fn spawn_site_stderr_reader(
     (errors, reader)
 }
 
+fn consume_site_stdout(
+    stdout: Option<std::process::ChildStdout>,
+    job_id: &str,
+    source_url: &str,
+) -> Option<(String, MediaPayloadIssue)> {
+    let mut invalid_output = None;
+    if let Some(stdout) = stdout {
+        let mut progress_state = YtdlpProgressState::default();
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix("DMINFO\u{a7}") {
+                let fields: Vec<&str> = rest.split('\u{a7}').collect();
+                if fields.len() >= 4 {
+                    let duration = fields[0].parse::<f64>().unwrap_or(0.0);
+                    let exact_size = progress_number(fields[1]);
+                    let estimated_size = progress_number(fields[2]);
+                    let title = fields[3..].join("\u{a7}");
+                    update_site_job(job_id, |job| {
+                        if !title.is_empty() && title != "NA" {
+                            job["dmTitle"] = json!(title);
+                        }
+                        if duration > 0.0 {
+                            job["dmDurationSeconds"] = json!(duration);
+                        }
+                        if let Some(size) = exact_size.or(estimated_size) {
+                            job["totalLength"] = json!(size.to_string());
+                            job["dmTotalEstimated"] =
+                                json!(exact_size.is_none() && estimated_size.is_some());
+                        }
+                    });
+                }
+                continue;
+            }
+            if let Some(path) = line.strip_prefix("DMFILE\u{a7}") {
+                if let Some(issue) = downloaded_media_payload_issue(std::path::Path::new(path)) {
+                    invalid_output = Some((path.to_string(), issue));
+                    continue;
+                }
+                if let Ok(metadata) = std::fs::metadata(path) {
+                    let size = metadata.len();
+                    let full_path = path.to_string();
+                    update_site_job(job_id, |job| {
+                        job["totalLength"] = json!(size.to_string());
+                        job["completedLength"] = json!(size.to_string());
+                        job["dmTotalEstimated"] = json!(false);
+                        job["files"] = json!([{
+                            "path": full_path,
+                            "uris": [{ "uri": source_url }]
+                        }]);
+                    });
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("DM\u{a7}") {
+                let fields: Vec<&str> = rest.split('\u{a7}').collect();
+                if fields.len() >= 5 {
+                    let downloaded = progress_number(fields[0]).unwrap_or(0);
+                    let exact_total = progress_number(fields[1]);
+                    let estimated_total = progress_number(fields[2]);
+                    let speed = fields[3].parse::<f64>().unwrap_or(0.0) as u64;
+                    let title = fields[4..].join("\u{a7}");
+                    let progress = accumulate_ytdlp_progress(
+                        &mut progress_state,
+                        downloaded,
+                        exact_total,
+                        estimated_total,
+                    );
+                    update_site_job(job_id, |job| {
+                        job["completedLength"] = json!(progress.completed.to_string());
+                        if let Some(total) = progress.total {
+                            job["totalLength"] = json!(total.to_string());
+                            job["dmTotalEstimated"] = json!(progress.total_is_estimate);
+                        }
+                        job["downloadSpeed"] = json!(speed.to_string());
+                        if !title.is_empty() && title != "NA" {
+                            job["dmTitle"] = json!(title);
+                        }
+                    });
+                }
+                continue;
+            }
+        }
+    }
+    invalid_output
+}
+
 fn start_site_download_with_fallbacks(
     url: String,
     mut options: MediaDownloadOptions,
@@ -2467,83 +2552,7 @@ fn start_site_download_with_fallbacks(
     let (errbuf, stderr_reader) = spawn_site_stderr_reader(stderr, id.clone());
 
     std::thread::spawn(move || {
-        let mut invalid_output = None;
-        if let Some(out) = stdout {
-            let mut progress_state = YtdlpProgressState::default();
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if let Some(rest) = line.strip_prefix("DMINFO\u{a7}") {
-                    let fields: Vec<&str> = rest.split('\u{a7}').collect();
-                    if fields.len() >= 4 {
-                        let duration = fields[0].parse::<f64>().unwrap_or(0.0);
-                        let exact_size = progress_number(fields[1]);
-                        let estimated_size = progress_number(fields[2]);
-                        let title = fields[3..].join("\u{a7}");
-                        update_site_job(&id2, |job| {
-                            if !title.is_empty() && title != "NA" {
-                                job["dmTitle"] = json!(title);
-                            }
-                            if duration > 0.0 {
-                                job["dmDurationSeconds"] = json!(duration);
-                            }
-                            if let Some(size) = exact_size.or(estimated_size) {
-                                job["totalLength"] = json!(size.to_string());
-                                job["dmTotalEstimated"] =
-                                    json!(exact_size.is_none() && estimated_size.is_some());
-                            }
-                        });
-                    }
-                    continue;
-                }
-                // Final merged file path (printed after move) -> use its real size.
-                if let Some(path) = line.strip_prefix("DMFILE\u{a7}") {
-                    if let Some(issue) = downloaded_media_payload_issue(std::path::Path::new(path))
-                    {
-                        invalid_output = Some((path.to_string(), issue));
-                        continue;
-                    }
-                    if let Ok(meta) = std::fs::metadata(path) {
-                        let size = meta.len();
-                        let full = path.to_string();
-                        update_site_job(&id2, |j| {
-                            j["totalLength"] = json!(size.to_string());
-                            j["completedLength"] = json!(size.to_string());
-                            j["dmTotalEstimated"] = json!(false);
-                            j["files"] =
-                                json!([{ "path": full, "uris": [{ "uri": url_log.clone() }] }]);
-                        });
-                    }
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("DM\u{a7}") {
-                    let p: Vec<&str> = rest.split('\u{a7}').collect();
-                    if p.len() >= 5 {
-                        let downloaded = progress_number(p[0]).unwrap_or(0);
-                        let exact_total = progress_number(p[1]);
-                        let estimated_total = progress_number(p[2]);
-                        let speed = p[3].parse::<f64>().unwrap_or(0.0) as u64;
-                        let title = p[4..].join("\u{a7}");
-                        let progress = accumulate_ytdlp_progress(
-                            &mut progress_state,
-                            downloaded,
-                            exact_total,
-                            estimated_total,
-                        );
-                        update_site_job(&id2, |j| {
-                            j["completedLength"] = json!(progress.completed.to_string());
-                            if let Some(total) = progress.total {
-                                j["totalLength"] = json!(total.to_string());
-                                j["dmTotalEstimated"] = json!(progress.total_is_estimate);
-                            }
-                            j["downloadSpeed"] = json!(speed.to_string());
-                            if !title.is_empty() && title != "NA" {
-                                j["dmTitle"] = json!(title);
-                            }
-                        });
-                    }
-                    continue;
-                }
-            }
-        }
+        let invalid_output = consume_site_stdout(stdout, &id2, &url_log);
         let process_success = child.wait().map(|s| s.success()).unwrap_or(false);
         let _ = stderr_reader.join();
         if let Some(path) = output_reservation.as_deref() {
