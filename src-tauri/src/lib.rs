@@ -5,6 +5,7 @@ mod browser_import;
 mod browser_rules;
 mod collections;
 mod download_categories;
+mod download_files;
 mod download_meta;
 mod download_queues;
 mod file_naming;
@@ -39,6 +40,10 @@ use browser_rules::{get_rules, load_rules, rules, save_rules, set_rules};
 #[cfg(test)]
 use download_categories::{category_auto_capture_additions, default_categories};
 use download_categories::{category_of, get_categories, load_categories, set_categories};
+use download_files::{
+    clear_download_cache, delete_task_files, is_gone, move_file, organize_file, rename_file,
+    retry_filename,
+};
 use download_meta::{
     DirectMediaRetryContext, DlMeta, attach_direct_media_retry_context, attach_profile_snapshot,
     dl_meta, get_dl_meta, load_dl_meta, mark_download_added, record_source_edit, save_dl_meta,
@@ -61,10 +66,10 @@ use file_naming::{
 #[cfg(test)]
 use history::{LifetimeStatsState, lifetime_stats_value, record_lifetime_entry};
 use history::{
-    collect_completed_gids, export_history, history, lifetime_stats, load_history,
+    collect_completed_gids, export_history, history, history_path, lifetime_stats, load_history,
     load_history_limit, load_lifetime_stats, record_history as persist_history_record,
     remove_from_history, reset_lifetime_stats_state, save_history, set_history_limit,
-    take_history_value, update_history,
+    take_history_value,
 };
 use once_cell::sync::{Lazy, OnceCell};
 use pending::{pending, remove_pending, take_pending, update_pending};
@@ -1310,20 +1315,6 @@ fn run_on_complete(gid: &str, path: &str, name: &str) {
         }
         _ => {}
     }
-}
-
-fn history_path(gid: &str) -> Option<String> {
-    history().lock().ok().and_then(|h| {
-        h.iter()
-            .find(|x| x.get("gid").and_then(|g| g.as_str()) == Some(gid))
-            .and_then(|x| {
-                x.get("files")
-                    .and_then(|f| f.get(0))
-                    .and_then(|f| f.get("path"))
-                    .and_then(|p| p.as_str())
-                    .map(String::from)
-            })
-    })
 }
 
 fn focus_main() {
@@ -6114,20 +6105,7 @@ async fn organize(gid: String) -> Result<String, String> {
     if path.is_empty() {
         return Err("no path".into());
     }
-    let src = std::path::PathBuf::from(&path);
-    let name = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file")
-        .to_string();
-    let dest_dir = category_of(&name).1;
-    std::fs::create_dir_all(&dest_dir).ok();
-    let dest = dest_dir.join(&name);
-    if src != dest && src.exists() && std::fs::rename(&src, &dest).is_err() {
-        std::fs::copy(&src, &dest).map_err(|e| e.to_string())?;
-        std::fs::remove_file(&src).ok();
-    }
-    Ok(dest.display().to_string())
+    organize_file(&path)
 }
 
 #[tauri::command]
@@ -6194,24 +6172,6 @@ async fn remove(gid: String) -> Result<(), String> {
         return Ok(());
     }
     client()?.remove(&gid).await.map_err(|e| e.to_string())
-}
-
-fn retry_filename(task: &Value, url: &str) -> String {
-    let failed_path = task
-        .get("files")
-        .and_then(|files| files.get(0))
-        .and_then(|file| file.get("path"))
-        .and_then(|value| value.as_str())
-        .unwrap_or("");
-    let failed_name = std::path::Path::new(failed_path)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("");
-    if failed_name.is_empty() || failed_name.starts_with('&') || failed_name.starts_with('?') {
-        url_filename(url)
-    } else {
-        failed_name.to_string()
-    }
 }
 
 #[tauri::command]
@@ -6419,22 +6379,6 @@ async fn redownload(url: String, path: String) -> Result<String, String> {
 #[tauri::command]
 async fn clear_gone() -> Result<u64, String> {
     let c = client()?;
-    let is_gone = |t: &Value| -> bool {
-        let status = t.get("status").and_then(|s| s.as_str()).unwrap_or("");
-        if status == "error" || status == "removed" {
-            return true;
-        }
-        let path = t
-            .get("files")
-            .and_then(|f| f.get(0))
-            .and_then(|f| f.get("path"))
-            .and_then(|p| p.as_str())
-            .unwrap_or("");
-        status == "complete"
-            && !path.is_empty()
-            && std::path::Path::new(path).is_absolute()
-            && !std::path::Path::new(path).exists()
-    };
     let mut cleared: HashSet<String> = HashSet::new();
     if let Ok(stopped) = c.tell_stopped().await
         && let Some(arr) = stopped.as_array()
@@ -6489,59 +6433,8 @@ async fn clear_cache() -> Result<Value, String> {
             }
         }
     }
-    let mut freed = 0u64;
-    let mut removed = 0u64;
     let base = download_dir();
-    let mut dirs = vec![base.clone()];
-    if let Ok(rd) = std::fs::read_dir(&base) {
-        for e in rd.flatten() {
-            if e.path().is_dir() {
-                dirs.push(e.path());
-            }
-        }
-    }
-    for d in dirs {
-        let rd = match std::fs::read_dir(&d) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                continue;
-            }
-            let full = path.display().to_string();
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let is_temp = name.ends_with(".dm-new")
-                || name.ends_with(".dm-new.aria2")
-                || name.ends_with(".dm-auth");
-            let is_ctrl = name.ends_with(".aria2");
-            if !is_temp && !is_ctrl {
-                continue;
-            }
-            let controlled = full.strip_suffix(".aria2").unwrap_or(&full).to_string();
-            if keep.contains(&full) || keep.contains(&controlled) {
-                continue;
-            }
-            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            if std::fs::remove_file(&path).is_ok() {
-                freed += sz;
-                removed += 1;
-            }
-            // For an orphaned .aria2, also drop its stalled partial file.
-            if is_ctrl {
-                let partial = std::path::PathBuf::from(&controlled);
-                if partial.exists() && !keep.contains(&controlled) {
-                    let psz = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
-                    if std::fs::remove_file(&partial).is_ok() {
-                        freed += psz;
-                        removed += 1;
-                    }
-                }
-            }
-        }
-    }
-    Ok(json!({ "bytes": freed, "files": removed }))
+    Ok(clear_download_cache(&keep, &base))
 }
 
 #[derive(Default, Deserialize)]
@@ -7313,62 +7206,6 @@ fn reveal_path(path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Top-level on-disk path holding a torrent's data: the torrent folder for
-/// multi-file torrents, or the single file otherwise. Derived from the file
-/// paths + info name so it works regardless of the download directory.
-fn torrent_root_path(v: &Value) -> Option<String> {
-    let info_name = v
-        .get("bittorrent")
-        .and_then(|b| b.get("info"))
-        .and_then(|i| i.get("name"))
-        .and_then(|n| n.as_str())
-        .filter(|s| !s.is_empty() && !s.starts_with("[METADATA]"))?;
-    let files = v.get("files").and_then(|f| f.as_array())?;
-    for f in files {
-        if let Some(p) = f.get("path").and_then(|p| p.as_str()) {
-            let path = std::path::Path::new(p);
-            // The deepest ancestor named `info_name` is the torrent's root.
-            for anc in path.ancestors() {
-                if anc.is_absolute() && anc.file_name().and_then(|n| n.to_str()) == Some(info_name)
-                {
-                    return Some(anc.display().to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Delete every on-disk file for a finished/active task. Torrents remove the
-/// whole folder (all files + sub-folders); other downloads remove the single
-/// output file. Only ever touches absolute paths.
-fn delete_task_files(v: &Value) {
-    if v.get("bittorrent").is_some()
-        && let Some(root) = torrent_root_path(v)
-    {
-        let p = std::path::PathBuf::from(&root);
-        if p.is_dir() {
-            let _ = std::fs::remove_dir_all(&p);
-        } else {
-            let _ = std::fs::remove_file(&p);
-        }
-        let _ = std::fs::remove_file(format!("{root}.aria2"));
-        return;
-    }
-    // Fall through: delete each listed file if the root couldn't be derived.
-    if let Some(files) = v.get("files").and_then(|f| f.as_array()) {
-        for f in files {
-            if let Some(p) = f.get("path").and_then(|p| p.as_str())
-                && !p.is_empty()
-                && std::path::Path::new(p).is_absolute()
-            {
-                let _ = std::fs::remove_file(p);
-                let _ = std::fs::remove_file(format!("{p}.aria2"));
-            }
-        }
-    }
-}
-
 /// Remove a download from the list AND delete its file(s) from disk.
 #[tauri::command]
 async fn delete_file(gid: String) -> Result<(), String> {
@@ -7400,74 +7237,6 @@ async fn delete_file(gid: String) -> Result<(), String> {
         delete_task_files(&v);
     }
     Ok(())
-}
-
-/// Rename a completed file in place.
-#[tauri::command]
-fn rename_file(gid: String, new_name: String) -> Result<String, String> {
-    let new_name = new_name.trim();
-    if new_name.is_empty() || new_name.contains('/') {
-        return Err("invalid name".into());
-    }
-    let old = history_path(&gid).ok_or("not found")?;
-    let src = std::path::PathBuf::from(&old);
-    let parent = src.parent().ok_or("no parent")?;
-    let dest = parent.join(new_name);
-    std::fs::rename(&src, &dest).map_err(|e| e.to_string())?;
-    let new_path = dest.display().to_string();
-    let np = new_path.clone();
-    update_history(&gid, move |j| {
-        let len = j
-            .get("files")
-            .and_then(|f| f.get(0))
-            .and_then(|f| f.get("length"))
-            .cloned()
-            .unwrap_or(json!("0"));
-        let uris = j
-            .get("files")
-            .and_then(|f| f.get(0))
-            .and_then(|f| f.get("uris"))
-            .cloned()
-            .unwrap_or(json!([]));
-        j["files"] = json!([{ "path": np, "length": len, "uris": uris }]);
-    });
-    Ok(new_path)
-}
-
-/// Move a completed file to another folder.
-#[tauri::command]
-fn move_file(gid: String, new_dir: String) -> Result<String, String> {
-    let new_dir = new_dir.trim();
-    if new_dir.is_empty() {
-        return Err("no folder".into());
-    }
-    let old = history_path(&gid).ok_or("not found")?;
-    let src = std::path::PathBuf::from(&old);
-    let name = src.file_name().ok_or("no name")?;
-    std::fs::create_dir_all(new_dir).ok();
-    let dest = std::path::Path::new(new_dir).join(name);
-    if std::fs::rename(&src, &dest).is_err() {
-        std::fs::copy(&src, &dest).map_err(|e| e.to_string())?;
-        std::fs::remove_file(&src).ok();
-    }
-    let new_path = dest.display().to_string();
-    let np = new_path.clone();
-    update_history(&gid, move |j| {
-        let len = j
-            .get("files")
-            .and_then(|f| f.get(0))
-            .and_then(|f| f.get("length"))
-            .cloned()
-            .unwrap_or(json!("0"));
-        let uris = j
-            .get("files")
-            .and_then(|f| f.get(0))
-            .and_then(|f| f.get("uris"))
-            .cloned()
-            .unwrap_or(json!([]));
-        j["files"] = json!([{ "path": np, "length": len, "uris": uris }]);
-    });
-    Ok(new_path)
 }
 
 #[tauri::command]

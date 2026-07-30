@@ -324,6 +324,22 @@ pub(crate) fn take_history_value(gid: &str) -> Option<Value> {
     output
 }
 
+pub(crate) fn history_path(gid: &str) -> Option<String> {
+    history().lock().ok().and_then(|records| {
+        records
+            .iter()
+            .find(|record| record.get("gid").and_then(Value::as_str) == Some(gid))
+            .and_then(|record| {
+                record
+                    .get("files")
+                    .and_then(|files| files.get(0))
+                    .and_then(|file| file.get("path"))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+    })
+}
+
 fn history_limit_file() -> std::path::PathBuf {
     state_dir().join(".downman-histlimit")
 }
