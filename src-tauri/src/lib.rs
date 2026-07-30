@@ -4,6 +4,7 @@ mod autostart;
 mod browser_rules;
 mod collections;
 mod download_categories;
+mod download_meta;
 mod download_queues;
 mod file_naming;
 mod history;
@@ -30,6 +31,11 @@ use browser_rules::{get_rules, load_rules, rules, save_rules, set_rules};
 #[cfg(test)]
 use download_categories::{category_auto_capture_additions, default_categories};
 use download_categories::{category_of, get_categories, load_categories, set_categories};
+use download_meta::{
+    DirectMediaRetryContext, DlMeta, attach_direct_media_retry_context, attach_profile_snapshot,
+    dl_meta, get_dl_meta, load_dl_meta, mark_download_added, record_source_edit, save_dl_meta,
+    set_dl_meta,
+};
 #[cfg(test)]
 use download_queues::normalize_queue_memberships;
 use download_queues::{
@@ -309,15 +315,6 @@ struct AppUpdateStatus {
     latest: String,
     available: bool,
     url: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SourceEditRecord {
-    old_url: String,
-    new_url: String,
-    edited_at: u64,
-    reused_partial: bool,
 }
 
 fn strong_etag(value: Option<&reqwest::header::HeaderValue>) -> Option<String> {
@@ -817,82 +814,6 @@ fn dl_on_complete() -> &'static Mutex<HashMap<String, (String, String)>> {
 // Stored in .downman-dlmeta.json as { gid: { "checksum": "sha256=...",
 // "verify": "ok"|"fail"|"pending"|"", "oncomplete_action": "...", "oncomplete_cmd": "..." } }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
-struct DirectMediaRetryContext {
-    #[serde(default)]
-    format: String,
-    #[serde(default)]
-    referer: Option<String>,
-    #[serde(default)]
-    cookies_browser: Option<String>,
-    #[serde(default)]
-    subs: bool,
-    #[serde(default)]
-    sponsorblock: bool,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
-struct DlMeta {
-    #[serde(default)]
-    checksum: String,
-    #[serde(default)]
-    verify: String, // ""=unchecked, "pending", "ok", "fail"
-    #[serde(default)]
-    oncomplete_action: String,
-    #[serde(default)]
-    oncomplete_cmd: String,
-    #[serde(default)]
-    added_at: u64,
-    #[serde(default)]
-    profile_id: String,
-    #[serde(default)]
-    profile_snapshot: Option<DownloadProfile>,
-    #[serde(default)]
-    schedule: scheduler::JobSchedule,
-    #[serde(default)]
-    network_override: scheduler::NetworkOverride,
-    #[serde(default)]
-    scheduler_paused: bool,
-    #[serde(default)]
-    source_edits: Vec<SourceEditRecord>,
-    #[serde(default)]
-    direct_media_retry: Option<DirectMediaRetryContext>,
-}
-
-static DL_META: OnceCell<Mutex<HashMap<String, DlMeta>>> = OnceCell::new();
-fn dl_meta() -> &'static Mutex<HashMap<String, DlMeta>> {
-    DL_META.get_or_init(|| Mutex::new(HashMap::new()))
-}
-fn dl_meta_file() -> std::path::PathBuf {
-    state_dir().join(".downman-dlmeta.json")
-}
-fn save_dl_meta() {
-    if let Ok(m) = dl_meta().lock()
-        && let Ok(s) = serde_json::to_string(&*m)
-    {
-        let _ = std::fs::write(dl_meta_file(), s);
-    }
-}
-fn load_dl_meta() {
-    if let Ok(s) = std::fs::read_to_string(dl_meta_file())
-        && let Ok(v) = serde_json::from_str::<HashMap<String, DlMeta>>(&s)
-        && let Ok(mut m) = dl_meta().lock()
-    {
-        *m = v;
-        let scheduler_owned: Vec<String> = m
-            .iter()
-            .filter(|(_, entry)| entry.scheduler_paused)
-            .map(|(gid, _)| gid.clone())
-            .collect();
-        for entry in m.values_mut() {
-            entry.network_override.has_password = false;
-        }
-        if let Ok(mut paused) = scheduler_paused().lock() {
-            paused.extend(scheduler_owned);
-        }
-    }
-}
-
 fn set_scheduler_pause_owner(gid: &str, owned: bool) {
     let changed = scheduler_paused()
         .lock()
@@ -953,68 +874,17 @@ fn transfer_job_metadata(old_gid: &str, new_gid: &str) {
     }
 }
 
-fn record_source_edit(gid: &str, old_url: &str, new_url: &str, reused_partial: bool) {
-    if let Ok(mut metadata) = dl_meta().lock() {
-        let edits = &mut metadata.entry(gid.to_string()).or_default().source_edits;
-        edits.push(SourceEditRecord {
-            old_url: old_url.to_string(),
-            new_url: new_url.to_string(),
-            edited_at: now_ms() as u64,
-            reused_partial,
-        });
-        if edits.len() > 20 {
-            edits.drain(..edits.len() - 20);
-        }
-    }
-    save_dl_meta();
-}
-
-fn mark_download_added(gid: &str) {
-    if gid.is_empty() {
-        return;
-    }
-    let mut changed = false;
-    if let Ok(mut metadata) = dl_meta().lock() {
-        let entry = metadata.entry(gid.to_string()).or_default();
-        if entry.added_at == 0 {
-            entry.added_at = now_ms() as u64;
-            changed = true;
-        }
-    }
-    if changed {
-        save_dl_meta();
-    }
-}
-
-fn attach_profile_snapshot(gid: &str, profile: &DownloadProfile) {
-    if gid.is_empty() {
-        return;
-    }
-    if let Ok(mut metadata) = dl_meta().lock() {
-        let entry = metadata.entry(gid.to_string()).or_default();
-        entry.profile_id = profile.id.clone();
-        entry.profile_snapshot = Some(profile.clone());
-    }
-    save_dl_meta();
-}
-
 fn attach_direct_media_retry(gid: &str, options: &MediaDownloadOptions) {
-    if gid.is_empty() {
-        return;
-    }
-    if let Ok(mut metadata) = dl_meta().lock() {
-        metadata
-            .entry(gid.to_string())
-            .or_default()
-            .direct_media_retry = Some(DirectMediaRetryContext {
+    attach_direct_media_retry_context(
+        gid,
+        DirectMediaRetryContext {
             format: options.format.clone(),
             referer: options.referer.clone(),
             cookies_browser: options.cookies.clone(),
             subs: options.subs,
             sponsorblock: options.sponsorblock,
-        });
-    }
-    save_dl_meta();
+        },
+    );
 }
 
 fn direct_media_retry_options(gid: &str, task: &Value) -> Option<MediaDownloadOptions> {
@@ -1107,41 +977,6 @@ fn transfer_queue_url(old_url: &str, new_url: &str) {
     if changed {
         save_qmember();
     }
-}
-
-#[tauri::command]
-fn set_dl_meta(
-    gid: String,
-    checksum: Option<String>,
-    oncomplete_action: Option<String>,
-    oncomplete_cmd: Option<String>,
-) -> Result<(), String> {
-    if let Ok(mut m) = dl_meta().lock() {
-        let e = m.entry(gid).or_default();
-        if let Some(c) = checksum {
-            e.checksum = c;
-            if !e.checksum.is_empty() && e.verify == "ok" {
-                e.verify = "pending".into();
-            }
-        }
-        if let Some(a) = oncomplete_action {
-            e.oncomplete_action = a;
-        }
-        if let Some(c) = oncomplete_cmd {
-            e.oncomplete_cmd = c;
-        }
-    }
-    save_dl_meta();
-    Ok(())
-}
-
-#[tauri::command]
-fn get_dl_meta(gid: String) -> DlMeta {
-    dl_meta()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&gid).cloned())
-        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -9448,7 +9283,7 @@ pub fn run() {
             load_trackers();
             load_history_limit();
             load_on_complete();
-            load_dl_meta();
+            load_dl_meta(scheduler_paused());
             load_ytdlp_cfg();
             match start_engine() {
                 Ok(child) => {
