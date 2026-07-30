@@ -13,6 +13,7 @@ mod download_queues;
 mod file_naming;
 mod history;
 mod media_policy;
+mod media_progress;
 mod pending;
 mod preflight;
 mod profiles;
@@ -77,12 +78,10 @@ use download_queues::{
 };
 #[cfg(test)]
 use file_naming::{
-    FILESYSTEM_NAME_MAX_BYTES, MAX_OUTPUT_FILENAME_BYTES, normalized_output_filename,
+    FILESYSTEM_NAME_MAX_BYTES, MAX_OUTPUT_FILENAME_BYTES, bounded_output_filename,
+    normalized_output_filename, reserved,
 };
-use file_naming::{
-    bounded_output_filename, organize_path, output_filename_with_content_type, reserved,
-    unique_out, unreserve,
-};
+use file_naming::{organize_path, output_filename_with_content_type, unique_out, unreserve};
 #[cfg(test)]
 use history::{LifetimeStatsState, lifetime_stats_value, record_lifetime_entry};
 use history::{
@@ -91,6 +90,13 @@ use history::{
     remove_from_history, reset_lifetime_stats_state, save_history, set_history_limit,
     take_history_value,
 };
+use media_progress::{
+    FfmpegProgressRecord, MediaPayloadIssue, YtdlpProgressState, accumulate_ytdlp_progress,
+    consume_ffmpeg_progress_line, downloaded_media_payload_issue, progress_number,
+    unique_ytdlp_stem,
+};
+#[cfg(test)]
+use media_progress::{media_payload_issue_from_prefix, ytdlp_out_stem};
 use once_cell::sync::{Lazy, OnceCell};
 use pending::{pending, remove_pending, take_pending, update_pending};
 use profiles::DownloadProfile;
@@ -107,9 +113,9 @@ use serde_json::{Value, json};
 use settings::{download_dir, legacy_state_dir, load_download_dir, set_download_dir, state_dir};
 use site_jobs::{site_cancelled, site_jobs, site_processes, update_site_job};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader};
 #[cfg(test)]
-use std::io::Write;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2127,207 +2133,6 @@ fn retryable_media_transport_error(message: &str) -> bool {
         || message.contains("ssl/tls handshake failure")
         || message.contains("error in the pull function")
         || message.contains("connection reset by peer")
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum MediaPayloadIssue {
-    HlsManifest,
-    DashManifest,
-    Html,
-    Json,
-}
-
-impl MediaPayloadIssue {
-    fn description(self) -> &'static str {
-        match self {
-            Self::HlsManifest => "HLS playlist",
-            Self::DashManifest => "DASH manifest",
-            Self::Html => "HTML page",
-            Self::Json => "JSON metadata",
-        }
-    }
-
-    fn ffmpeg_input_format(self) -> Option<&'static str> {
-        match self {
-            Self::HlsManifest => Some("hls"),
-            Self::DashManifest => Some("dash"),
-            Self::Html | Self::Json => None,
-        }
-    }
-}
-
-#[derive(Debug, Default, PartialEq)]
-struct FfmpegProgressRecord {
-    total_size: u64,
-    out_time_us: u64,
-    processing_speed: String,
-}
-
-#[derive(Debug, Default, PartialEq)]
-struct YtdlpProgressState {
-    phase_base: u64,
-    last_downloaded: u64,
-}
-
-#[derive(Debug, PartialEq)]
-struct YtdlpProgressUpdate {
-    completed: u64,
-    total: Option<u64>,
-    total_is_estimate: bool,
-}
-
-fn progress_number(value: &str) -> Option<u64> {
-    value
-        .parse::<f64>()
-        .ok()
-        .filter(|number| number.is_finite() && *number > 0.0)
-        .map(|number| number as u64)
-}
-
-fn accumulate_ytdlp_progress(
-    state: &mut YtdlpProgressState,
-    downloaded: u64,
-    exact_total: Option<u64>,
-    estimated_total: Option<u64>,
-) -> YtdlpProgressUpdate {
-    if downloaded + 1 < state.last_downloaded {
-        state.phase_base = state.phase_base.saturating_add(state.last_downloaded);
-    }
-    state.last_downloaded = downloaded;
-    let completed = state.phase_base.saturating_add(downloaded);
-    let total = exact_total
-        .or(estimated_total)
-        .map(|value| state.phase_base.saturating_add(value).max(completed));
-    YtdlpProgressUpdate {
-        completed,
-        total,
-        total_is_estimate: exact_total.is_none() && estimated_total.is_some(),
-    }
-}
-
-/// Consume one `ffmpeg -progress` key/value line. `Some(true)` marks the end of
-/// a sample and tells the caller to publish the accumulated values to the UI.
-fn consume_ffmpeg_progress_line(record: &mut FfmpegProgressRecord, line: &str) -> Option<bool> {
-    let (key, value) = line.trim().split_once('=')?;
-    match key {
-        "total_size" => record.total_size = value.parse().unwrap_or(record.total_size),
-        "out_time_us" => record.out_time_us = value.parse().unwrap_or(record.out_time_us),
-        "speed" => {
-            record.processing_speed = match value.trim() {
-                "" | "N/A" => String::new(),
-                speed => speed.to_string(),
-            }
-        }
-        "progress" => return Some(true),
-        "frame" | "fps" | "stream_0_0_q" | "bitrate" | "out_time_ms" | "out_time"
-        | "dup_frames" | "drop_frames" => {}
-        _ => return None,
-    }
-    Some(false)
-}
-
-fn media_payload_issue_from_prefix(prefix: &[u8]) -> Option<MediaPayloadIssue> {
-    let text = String::from_utf8_lossy(prefix);
-    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    let lowercase = trimmed.to_lowercase();
-    if trimmed.starts_with("#EXTM3U") {
-        Some(MediaPayloadIssue::HlsManifest)
-    } else if lowercase.starts_with("<mpd")
-        || (lowercase.starts_with("<?xml") && lowercase.contains("<mpd"))
-    {
-        Some(MediaPayloadIssue::DashManifest)
-    } else if lowercase.starts_with("<!doctype html") || lowercase.starts_with("<html") {
-        Some(MediaPayloadIssue::Html)
-    } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        Some(MediaPayloadIssue::Json)
-    } else {
-        None
-    }
-}
-
-fn downloaded_media_payload_issue(path: &std::path::Path) -> Option<MediaPayloadIssue> {
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    if !matches!(
-        extension.as_str(),
-        "mp4"
-            | "m4v"
-            | "webm"
-            | "mkv"
-            | "mov"
-            | "avi"
-            | "flv"
-            | "3gp"
-            | "mpeg"
-            | "mpg"
-            | "ts"
-            | "m4a"
-            | "mp3"
-            | "aac"
-            | "flac"
-            | "ogg"
-            | "opus"
-            | "wav"
-    ) {
-        return None;
-    }
-    let mut prefix = Vec::with_capacity(8192);
-    std::fs::File::open(path)
-        .ok()?
-        .take(8192)
-        .read_to_end(&mut prefix)
-        .ok()?;
-    media_payload_issue_from_prefix(&prefix)
-}
-
-/// Turn a user-chosen name into a yt-dlp output stem (no path separators or
-/// %-templates; a trailing media extension is stripped since yt-dlp appends the
-/// real one based on the chosen format).
-fn ytdlp_out_stem(name: &str) -> String {
-    let mut s: String = name.chars().filter(|c| *c != '/' && *c != '%').collect();
-    s = s.trim().to_string();
-    if let Some(dot) = s.rfind('.') {
-        let ext = &s[dot + 1..];
-        if !ext.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
-            s.truncate(dot);
-        }
-    }
-    if s.is_empty() { "video".into() } else { s }
-}
-
-fn unique_ytdlp_stem(dir: &std::path::Path, name: &str) -> (String, String) {
-    std::fs::create_dir_all(dir).ok();
-    let base = ytdlp_out_stem(name);
-    let mut index = 0;
-    loop {
-        let stem = bounded_output_filename(&base, (index > 0).then_some(index));
-        let prefix = format!("{stem}.");
-        let exists = std::fs::read_dir(dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .any(|filename| filename.starts_with(&prefix));
-        let reservation = dir
-            .join(format!("{stem}.__dm_ytdlp__"))
-            .display()
-            .to_string();
-        let reserved_now = reserved()
-            .lock()
-            .map(|paths| paths.contains(&reservation))
-            .unwrap_or(false);
-        if !exists && !reserved_now {
-            if let Ok(mut paths) = reserved().lock() {
-                paths.insert(reservation.clone());
-            }
-            return (stem, reservation);
-        }
-        index += 1;
-    }
 }
 
 fn decide_media_route(candidate: &MediaCandidate, options: &MediaDownloadOptions) -> Routing {
