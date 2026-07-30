@@ -19,6 +19,7 @@ mod media_routing;
 mod pending;
 mod preflight;
 mod profiles;
+mod remote;
 mod routing;
 mod scheduler;
 mod search;
@@ -113,6 +114,7 @@ use pending::{pending, remove_pending, take_pending, update_pending};
 use profiles::DownloadProfile;
 use rand::RngExt;
 use regex::Regex;
+use remote::{RemoteActions, remote_list_json as remote_list_json_service};
 use routing::{Route, Routing, decide_route, is_direct_file_url, is_torrent_like};
 #[cfg(test)]
 use routing::{
@@ -161,10 +163,6 @@ static SHUTDOWN_WHEN_DONE: AtomicBool = AtomicBool::new(false);
 static AV_SCAN: AtomicBool = AtomicBool::new(false);
 /// Auto-extract finished archives into a subfolder.
 static AUTO_EXTRACT: AtomicBool = AtomicBool::new(false);
-/// Remote web UI (LAN control surface) — token-protected, off by default.
-static REMOTE_ENABLED: AtomicBool = AtomicBool::new(false);
-static REMOTE_STARTED: AtomicBool = AtomicBool::new(false);
-static REMOTE_TOKEN: OnceCell<String> = OnceCell::new();
 /// URLs whose downloads came from the Site Grabber (kept out of the main lists).
 static GRABBED: OnceCell<Mutex<Value>> = OnceCell::new();
 /// A pending "open the Site Grabber for this URL" request from the extension.
@@ -6126,36 +6124,9 @@ fn set_auto_extract(enable: bool) {
     AUTO_EXTRACT.store(enable, Ordering::Relaxed);
 }
 
-fn remote_token() -> &'static str {
-    REMOTE_TOKEN.get_or_init(|| {
-        let mut rng = rand::rng();
-        (0..32)
-            .map(|_| {
-                b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-                    [rng.random_range(0..62)] as char
-            })
-            .collect()
-    })
-}
-
-fn local_ip() -> String {
-    std::net::UdpSocket::bind("0.0.0.0:0")
-        .ok()
-        .and_then(|s| {
-            s.connect("8.8.8.8:80").ok()?;
-            s.local_addr().ok()
-        })
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string())
-}
-
 #[tauri::command]
 fn remote_info() -> Value {
-    json!({
-        "enabled": REMOTE_ENABLED.load(Ordering::Relaxed),
-        "token": remote_token(),
-        "url": format!("http://{}:6803/?t={}", local_ip(), remote_token())
-    })
+    remote::remote_info()
 }
 
 /// Resolve the bundled extension folder path and the pre-built .zip/.xpi archives.
@@ -6207,158 +6178,43 @@ fn extension_paths() -> Value {
     })
 }
 
+fn remote_pause(gid: String) {
+    let _ = tauri::async_runtime::block_on(pause(gid));
+}
+
+fn remote_resume(gid: String) {
+    let _ = tauri::async_runtime::block_on(resume(gid));
+}
+
+fn remote_pause_all() {
+    let _ = tauri::async_runtime::block_on(pause_all());
+}
+
+fn remote_resume_all() {
+    let _ = tauri::async_runtime::block_on(resume_all());
+}
+
+fn remote_organize_enabled() -> bool {
+    ORGANIZE.load(Ordering::Relaxed)
+}
+
 #[tauri::command]
 fn set_remote(enable: bool) -> Value {
-    REMOTE_ENABLED.store(enable, Ordering::Relaxed);
-    if enable && !REMOTE_STARTED.swap(true, Ordering::Relaxed) {
-        start_remote_server();
-    }
-    remote_info()
+    remote::set_remote(
+        enable,
+        REMOTE_HTML,
+        RemoteActions::new(
+            remote_pause,
+            remote_resume,
+            remote_pause_all,
+            remote_resume_all,
+            remote_organize_enabled,
+        ),
+    )
 }
 
 fn remote_list_json() -> Value {
-    let c = match ARIA2.get() {
-        Some(c) => c,
-        None => return json!({ "downloads": [] }),
-    };
-    let mut items: Vec<Value> = Vec::new();
-    let fetches = [
-        tauri::async_runtime::block_on(c.tell_active()),
-        tauri::async_runtime::block_on(c.tell_waiting()),
-        tauri::async_runtime::block_on(c.tell_stopped()),
-    ];
-    for f in fetches {
-        if let Ok(a) = f
-            && let Some(list) = a.as_array()
-        {
-            for t in list {
-                items.push(json!({
-                    "gid": t.get("gid").and_then(|g| g.as_str()).unwrap_or(""),
-                    "name": task_name(t),
-                    "status": t.get("status").and_then(|s| s.as_str()).unwrap_or(""),
-                    "total": t.get("totalLength").and_then(|s| s.as_str()).unwrap_or("0"),
-                    "done": t.get("completedLength").and_then(|s| s.as_str()).unwrap_or("0"),
-                    "speed": t.get("downloadSpeed").and_then(|s| s.as_str()).unwrap_or("0")
-                }));
-            }
-        }
-    }
-    if let Ok(jobs) = site_jobs().lock() {
-        for task in jobs.iter() {
-            items.push(json!({
-                "gid": task.get("gid").and_then(|g| g.as_str()).unwrap_or(""),
-                "name": task_name(task),
-                "status": task.get("status").and_then(|s| s.as_str()).unwrap_or(""),
-                "total": task.get("totalLength").and_then(|s| s.as_str()).unwrap_or("0"),
-                "done": task.get("completedLength").and_then(|s| s.as_str()).unwrap_or("0"),
-                "speed": task.get("downloadSpeed").and_then(|s| s.as_str()).unwrap_or("0")
-            }));
-        }
-    }
-    json!({ "downloads": items })
-}
-
-fn rq_param(url: &str, key: &str) -> Option<String> {
-    let q = url.split('?').nth(1)?;
-    for pair in q.split('&') {
-        let mut it = pair.splitn(2, '=');
-        if it.next() == Some(key) {
-            return Some(percent_decode(it.next().unwrap_or("")));
-        }
-    }
-    None
-}
-
-fn start_remote_server() {
-    std::thread::spawn(|| {
-        let server = match tiny_http::Server::http("0.0.0.0:6803") {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        for req in server.incoming_requests() {
-            let url = req.url().to_string();
-            let path = url.split('?').next().unwrap_or("/").to_string();
-            let authed = REMOTE_ENABLED.load(Ordering::Relaxed)
-                && rq_param(&url, "t").as_deref() == Some(remote_token());
-            if !authed {
-                let _ = req
-                    .respond(tiny_http::Response::from_string("Forbidden").with_status_code(403));
-                continue;
-            }
-            let html_ct = tiny_http::Header::from_bytes(
-                &b"Content-Type"[..],
-                &b"text/html; charset=utf-8"[..],
-            )
-            .unwrap();
-            let json_ct =
-                tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-                    .unwrap();
-            match path.as_str() {
-                "/" => {
-                    let _ = req.respond(
-                        tiny_http::Response::from_string(REMOTE_HTML).with_header(html_ct),
-                    );
-                }
-                "/list" => {
-                    let _ = req.respond(
-                        tiny_http::Response::from_string(remote_list_json().to_string())
-                            .with_header(json_ct),
-                    );
-                }
-                "/pause" => {
-                    if let Some(gid) = rq_param(&url, "gid") {
-                        let _ = tauri::async_runtime::block_on(pause(gid));
-                    }
-                    let _ =
-                        req.respond(tiny_http::Response::from_string("{}").with_header(json_ct));
-                }
-                "/resume" => {
-                    if let Some(gid) = rq_param(&url, "gid") {
-                        let _ = tauri::async_runtime::block_on(resume(gid));
-                    }
-                    let _ =
-                        req.respond(tiny_http::Response::from_string("{}").with_header(json_ct));
-                }
-                "/pauseall" => {
-                    let _ = tauri::async_runtime::block_on(pause_all());
-                    let _ =
-                        req.respond(tiny_http::Response::from_string("{}").with_header(json_ct));
-                }
-                "/resumeall" => {
-                    let _ = tauri::async_runtime::block_on(resume_all());
-                    let _ =
-                        req.respond(tiny_http::Response::from_string("{}").with_header(json_ct));
-                }
-                "/add" => {
-                    if let (Some(c), Some(u)) = (ARIA2.get(), rq_param(&url, "uri"))
-                        && (u.starts_with("http") || u.starts_with("magnet:"))
-                    {
-                        let fname = url_filename(&u);
-                        let tdir = if ORGANIZE.load(Ordering::Relaxed) {
-                            category_of(&fname).1
-                        } else {
-                            download_dir()
-                        };
-                        let out = unique_out(&tdir, &fname);
-                        let opts = json!({ "dir": tdir.display().to_string(), "out": out });
-                        if let Ok(gid) = tauri::async_runtime::block_on(c.add_uri(vec![u], opts)) {
-                            mark_download_added(&gid);
-                            if let Ok(mut s) = no_organize().lock() {
-                                s.insert(gid);
-                            }
-                        }
-                    }
-                    let _ =
-                        req.respond(tiny_http::Response::from_string("{}").with_header(json_ct));
-                }
-                _ => {
-                    let _ = req.respond(
-                        tiny_http::Response::from_string("Not found").with_status_code(404),
-                    );
-                }
-            }
-        }
-    });
+    remote_list_json_service()
 }
 
 const REMOTE_HTML: &str = r##"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>DownMan Remote</title><style>body{font-family:system-ui,sans-serif;background:#0b0d17;color:#e2e8f0;margin:0;padding:12px}h1{font-size:18px;margin:0 0 12px}.row{background:#161a2b;border:1px solid #ffffff14;border-radius:10px;padding:10px;margin-bottom:8px}.bar{height:6px;background:#2a3050;border-radius:99px;overflow:hidden;margin-top:6px}.fill{height:100%;background:linear-gradient(90deg,#0a74f0,#cf2ea0)}.n{font-size:13px;word-break:break-all}.m{font-size:11px;color:#94a3b8;display:flex;justify-content:space-between;margin-top:4px}button{background:#0a74f0;color:#fff;border:0;border-radius:8px;padding:6px 10px;font-size:12px;margin-right:6px}input{background:#0b0d17;border:1px solid #ffffff22;color:#e2e8f0;border-radius:8px;padding:8px;width:100%;box-sizing:border-box;margin-bottom:8px}.top{display:flex;gap:6px;margin-bottom:10px}</style></head><body><h1>DownMan Remote</h1><input id=u placeholder="Paste a link to add…"><div class=top><button onclick=add()>Add</button><button onclick="api('/pauseall')">Pause all</button><button onclick="api('/resumeall')">Resume all</button></div><div id=list></div><script>var T=new URLSearchParams(location.search).get('t');function q(p){return p+(p.indexOf('?')<0?'?':'&')+'t='+encodeURIComponent(T)}function api(p){return fetch(q(p)).then(function(r){return r.json()}).catch(function(){})}function add(){var u=document.getElementById('u').value.trim();if(u){api('/add?uri='+encodeURIComponent(u));document.getElementById('u').value=''}}function esc(s){return (s||'').replace(/[&<>]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;'}[c]})}function hs(b){b=+b||0;if(!b)return'';var u=['B','KB','MB','GB','TB'],i=0;while(b>=1024&&i<4){b/=1024;i++}return b.toFixed(1)+u[i]}function load(){fetch(q('/list')).then(function(r){return r.json()}).then(function(d){var h='';(d.downloads||[]).forEach(function(t){var pct=+t.total>0?Math.min(100,100*t.done/t.total):0;var act=t.status=='active';h+='<div class=row><div class=n>'+esc(t.name)+'</div><div class=bar><div class=fill style="width:'+pct+'%"></div></div><div class=m><span>'+hs(t.done)+' / '+hs(t.total)+' · '+pct.toFixed(0)+'%</span><span>'+(act?hs(t.speed)+'/s':t.status)+'</span></div><div style=margin-top:6px>'+(act?'<button onclick="api(\'/pause?gid='+t.gid+'\').then(load)">Pause</button>':'<button onclick="api(\'/resume?gid='+t.gid+'\').then(load)">Resume</button>')+'</div></div>'});document.getElementById('list').innerHTML=h||'<p style=color:#94a3b8>No downloads.</p>'}).catch(function(){})}load();setInterval(load,1500);</script></body></html>"##;
