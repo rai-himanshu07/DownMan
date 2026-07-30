@@ -230,18 +230,37 @@ source or the page provides another independently bindable player signal.
 
 ## Rust core surface (`src-tauri/src`)
 
-- `lib.rs` — Tauri builder, plugin setup, `start_engine()` (spawns aria2c, self‑heals the port),
-    `start_bridge()` (tiny_http), process lifecycle, command registration, and cross-module orchestration.
-- `aria2.rs` — typed JSON‑RPC client (`add_uri`, `pause`, `unpause`, `pause_all`, `unpause_all`,
-  `remove`, `tell_active/waiting/stopped`, `tell_status`, `global_stat`, `change_global_option`).
-- `state_db.rs` — SQLite connection policy, schema migrations, and non-destructive legacy backup.
-- `profiles.rs` / `media_policy.rs` — reusable profile CRUD, validation, output/network defaults,
-    and yt-dlp/aria2 argument construction.
-- `collections.rs` / `preflight.rs` / `search.rs` — bounded extraction, paged review state,
-    selection, cancellation, and commit bookkeeping.
-- `archive.rs` — completed-media identity, yt-dlp archive export, and M3U generation.
-- `scheduler.rs` — global/queue/job window evaluation and network override normalization.
-- `subscriptions.rs` — followed-source claims, seen identities, Review Inbox, and polling state.
+`lib.rs` is the Tauri **composition root**: plugin setup, application-handle effects, aria2 process
+startup/shutdown, command registration, and cross-service wiring. It retains thin bridge and engine
+entry points, while implementation state and behavior live with focused owner modules:
+
+- **Engine, routing, and task shaping** — `aria2.rs`, `routing.rs`, `snapshot.rs`, `task_utils.rs`,
+    `pending.rs`, `url_utils.rs`, and `file_naming.rs` own RPC, route selection, pure snapshot
+    overlays, task identities, pending state, URL/MIME helpers, and bounded output allocation.
+- **Browser integration** — `browser_bridge.rs`, `browser_takeover.rs`, `browser_rules.rs`, and
+    `browser_import.rs` own the loopback transport, pairing/claim protocol, ephemeral authenticated
+    replay, interception policy, and constrained local-file adoption.
+- **Download state and completion** — `download_categories.rs`, `download_files.rs`,
+    `download_meta.rs`, `download_queues.rs`, `history.rs`, `completion_watcher.rs`,
+    `completion_actions.rs`, and `redownload.rs` own durable metadata, file operations, queue
+    membership, history, completion harvesting/actions, retry state, and validated replacement.
+- **Media pipeline** — `media_jobs.rs`, `media_routing.rs`, `media_progress.rs`, and
+    `media_policy.rs` own candidate routing, bounded yt-dlp/ffmpeg process lifecycles, progress
+    parsing, payload validation, and semantic media policy.
+- **Profiles and workflow state** — `profiles.rs`, `collections.rs`, `preflight.rs`, `search.rs`,
+    `archive.rs`, `subscriptions.rs`, and `state_db.rs` own reusable policy, paged workflows,
+    completed-media identity, followed-source claims, Review Inbox state, and SQLite migration.
+- **Runtime policy** — `job_policy.rs`, `scheduler.rs`, `queue_runtime.rs`, `source_edit.rs`,
+    `network_policy.rs`, and `runtime_monitor.rs` own memory-only job credentials, schedule/network
+    precedence, queue enforcement, identity-safe source replacement, metered policy, telemetry,
+    shared engine statistics, and sleep inhibition.
+- **Application services** — `site_jobs.rs`, `site_grabber.rs`, `clipboard.rs`, `remote.rs`,
+    `settings.rs`, `system.rs`, `trackers.rs`, `updater.rs`, and `autostart.rs` own their respective
+    worker state, OS integration, persisted settings, and bounded background services.
+
+Owner modules expose narrow crate-level APIs. Root-only effects are supplied through small callback
+runtime values rather than a shared all-purpose state object. See
+[ADR-0017](adr/0017-ownership-first-rust-services.md).
 
 **Command groups exposed to the UI:** engine control and snapshots; profile/media-policy CRUD;
 collection inspection; preflight review; archive/M3U export; scheduler and per-job policy;

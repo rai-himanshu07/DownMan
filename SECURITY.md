@@ -33,6 +33,13 @@ DownMan runs entirely on the local machine and opens only **loopback‑bound** s
   `Origin` (`http(s)://…` or `null`) are rejected, and operational routes require a token obtained
   through a one-shot pairing window explicitly opened by the user. Resetting paired extensions
   rotates that token immediately.
+- **Authenticated browser takeover** — opt-in credentialed `GET` downloads are classified by
+  request capability rather than host. Cookie and Authorization values are bounded to the exact
+  redirect hop and remain only in extension/native process memory; they are never written to
+  browser session storage, aria2 sessions, SQLite/history, logs, or process arguments. Native
+  replay disables redirects so credentials cannot cross an origin boundary, and the browser copy
+  is canceled only after the native response and initial payload validate. See
+  [ADR-0016](docs/adr/0016-ephemeral-authenticated-browser-takeover.md).
 - **aria2 JSON‑RPC** — `127.0.0.1:6810`, protected by a random per‑session secret token.
 - **Remote web UI** — **off by default**; when enabled it is token‑protected and intended
   for trusted LAN use only.

@@ -49,3 +49,10 @@ root with mode `0600`; it is never exposed through diagnostics or the ordinary b
 The HTTP transport remains deliberate: the extension only polls while its popup is open, while the
 Rust backend continues to own schedules, completion handling, and follows. Authenticated routes now
 cover add, format lookup, rules, task snapshots, Site Grabber requests, and bounded task actions.
+
+## Update (2026-07-30)
+
+The paired bridge also exposes opt-in `POST /takeover` and `GET /takeover/status` for authenticated
+browser downloads. These routes carry bounded one-shot request context, resolve MV3 worker restart
+races, and fail back to browser ownership. Their credential scope, validation order, and persistence
+constraints are defined by [ADR-0016](0016-ephemeral-authenticated-browser-takeover.md).

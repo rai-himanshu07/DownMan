@@ -1,6 +1,6 @@
 # ADR‑0005: Smart media capture UX
 
-- **Status:** Superseded in 0.1.3
+- **Status:** Superseded by ADR-0013
 - **Date:** 2026-06-29
 - **Deciders:** Project owner
 
