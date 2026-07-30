@@ -1,6 +1,7 @@
 mod archive;
 mod aria2;
 mod collections;
+mod file_naming;
 mod media_policy;
 mod preflight;
 mod profiles;
@@ -11,6 +12,14 @@ mod subscriptions;
 mod url_utils;
 
 use aria2::{Aria2, Snapshot};
+#[cfg(test)]
+use file_naming::{
+    FILESYSTEM_NAME_MAX_BYTES, MAX_OUTPUT_FILENAME_BYTES, normalized_output_filename,
+};
+use file_naming::{
+    bounded_output_filename, organize_path, output_filename_with_content_type, reserved,
+    unique_out, unreserve,
+};
 use once_cell::sync::{Lazy, OnceCell};
 use profiles::DownloadProfile;
 use rand::RngExt;
@@ -49,8 +58,6 @@ static HISTORY: OnceCell<Mutex<Vec<Value>>> = OnceCell::new();
 static LIFETIME_STATS: OnceCell<Mutex<LifetimeStatsState>> = OnceCell::new();
 /// gids the user gave an explicit save folder — skip auto-organize for them.
 static NO_ORGANIZE: OnceCell<Mutex<HashSet<String>>> = OnceCell::new();
-/// Full target paths reserved by in-flight downloads (collision avoidance).
-static RESERVED: OnceCell<Mutex<HashSet<String>>> = OnceCell::new();
 /// Show the confirmation dialog for browser downloads (default on).
 static ASK_BEFORE: AtomicBool = AtomicBool::new(true);
 /// Auto-sort finished files into category subfolders (synced from the UI).
@@ -2252,128 +2259,6 @@ fn history_path(gid: &str) -> Option<String> {
                     .map(String::from)
             })
     })
-}
-
-/// Move a finished file into its category subfolder; returns the resulting path.
-fn reserved() -> &'static Mutex<HashSet<String>> {
-    RESERVED.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// Choose a save name in `dir` that collides with neither an existing file nor an
-/// in-flight download, then reserve it. Returns just the file name (for aria2 `out`).
-/// This is what stops batch downloads with the same name from overwriting each other.
-const FILESYSTEM_NAME_MAX_BYTES: usize = 255;
-const MAX_OUTPUT_FILENAME_BYTES: usize = FILESYSTEM_NAME_MAX_BYTES - 15;
-
-fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
-    if value.len() <= max_bytes {
-        return value;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
-}
-
-fn normalized_output_filename(filename: &str) -> String {
-    let component = filename.rsplit(['/', '\\']).next().unwrap_or("").trim();
-    let component = component.replace('\0', "_");
-    if component.is_empty() || matches!(component.as_str(), "." | "..") {
-        "download".into()
-    } else {
-        component
-    }
-}
-
-fn bounded_output_filename(filename: &str, duplicate: Option<usize>) -> String {
-    let duplicate = duplicate
-        .map(|number| format!(" ({number})"))
-        .unwrap_or_default();
-    let (stem, extension) = match filename.rfind('.') {
-        Some(index) if index > 0 => (&filename[..index], &filename[index..]),
-        _ => (filename, ""),
-    };
-    let max_extension = MAX_OUTPUT_FILENAME_BYTES
-        .saturating_sub(duplicate.len())
-        .saturating_sub(1);
-    let extension = truncate_utf8_bytes(extension, max_extension);
-    let max_stem = MAX_OUTPUT_FILENAME_BYTES
-        .saturating_sub(duplicate.len())
-        .saturating_sub(extension.len());
-    let stem = truncate_utf8_bytes(stem, max_stem);
-    format!("{stem}{duplicate}{extension}")
-}
-
-fn output_filename_with_content_type(filename: &str, content_type: Option<&str>) -> String {
-    let mut filename = normalized_output_filename(filename);
-    if std::path::Path::new(&filename).extension().is_none()
-        && let Some(extension) = content_type
-            .map(str::to_lowercase)
-            .as_deref()
-            .and_then(ext_for_ctype)
-    {
-        filename.push('.');
-        filename.push_str(extension);
-    }
-    bounded_output_filename(&filename, None)
-}
-
-fn unique_out(dir: &std::path::Path, filename: &str) -> String {
-    std::fs::create_dir_all(dir).ok();
-    let filename = normalized_output_filename(filename);
-    let taken = |name: &str| -> bool {
-        let full = dir.join(name).display().to_string();
-        std::path::Path::new(&full).exists()
-            || std::path::Path::new(&format!("{full}.dm-auth")).exists()
-            || reserved()
-                .lock()
-                .map(|s| s.contains(&full))
-                .unwrap_or(false)
-    };
-    let mut name = bounded_output_filename(&filename, None);
-    let mut n = 1;
-    while taken(&name) && n < 10000 {
-        name = bounded_output_filename(&filename, Some(n));
-        n += 1;
-    }
-    if let Ok(mut s) = reserved().lock() {
-        s.insert(dir.join(&name).display().to_string());
-    }
-    name
-}
-
-fn unreserve(path: &str) {
-    if let Ok(mut s) = reserved().lock() {
-        s.remove(path);
-    }
-}
-
-/// Move a finished file into its category subfolder (unique name); returns the path.
-fn organize_path(path: &str) -> String {
-    let src = std::path::PathBuf::from(path);
-    let name = match src.file_name().and_then(|n| n.to_str()) {
-        Some(n) => n.to_string(),
-        None => return path.to_string(),
-    };
-    if !src.exists() {
-        return path.to_string();
-    }
-    let dest_dir = category_of(&name).1;
-    if src.parent() == Some(dest_dir.as_path()) {
-        return path.to_string(); // already in its category folder
-    }
-    let out = unique_out(&dest_dir, &name);
-    let dest = dest_dir.join(&out);
-    if std::fs::rename(&src, &dest).is_err() {
-        if std::fs::copy(&src, &dest).is_ok() {
-            std::fs::remove_file(&src).ok();
-        } else {
-            unreserve(&dest.display().to_string());
-            return path.to_string();
-        }
-    }
-    dest.display().to_string()
 }
 
 fn pending() -> &'static Mutex<Vec<Value>> {
