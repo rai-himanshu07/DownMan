@@ -1,5 +1,6 @@
 const s = document.getElementById("server");
 const i = document.getElementById("intercept");
+const a = document.getElementById("authenticated");
 const c = document.getElementById("cookies");
 const pair = document.getElementById("pair");
 const pairStatus = document.getElementById("pair-status");
@@ -22,6 +23,7 @@ chrome.storage.local.get(["server", "cookies"]).then(async (v) => {
     if (response.status === 401) throw new Error("Pairing required");
     const rules = await response.json();
     i.checked = rules.enabled !== false;
+    a.checked = rules.authenticatedTakeover === true;
     pairStatus.textContent = "Connected";
   } catch (error) {
     pairStatus.textContent = String(error).replace(/^Error:\s*/, "");
@@ -56,6 +58,19 @@ i.onchange = async () => {
     chrome.runtime.sendMessage({ dm: "rules-changed" }, () => void chrome.runtime.lastError);
   } catch {
     i.checked = !i.checked;
+  }
+};
+a.onchange = async () => {
+  try {
+    const response = await bridgeFetch("/rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ authenticatedTakeover: a.checked }),
+    });
+    if (!response.ok) throw new Error("save failed");
+    chrome.runtime.sendMessage({ dm: "rules-changed" }, () => void chrome.runtime.lastError);
+  } catch {
+    a.checked = !a.checked;
   }
 };
 c.onchange = () => chrome.storage.local.set({ cookies: c.value });

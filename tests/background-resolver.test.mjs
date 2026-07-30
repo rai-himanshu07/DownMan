@@ -15,6 +15,7 @@ function browserWorker(session = {}, options = {}) {
     downloadFilename: [],
     headersReceived: [],
     messages: [],
+    sendHeaders: [],
     storageChanged: [],
     tabRemoved: [],
   };
@@ -25,9 +26,11 @@ function browserWorker(session = {}, options = {}) {
   const resumed = [];
   const actions = [];
   const requests = [];
+  const takeoverEvents = [];
   const uiOptions = [];
   let runtimeLastError = null;
   let lastErrorReads = 0;
+  let rulesRequests = 0;
   const event = (bucket) => ({
     addListener(listener) {
       if (bucket) listeners[bucket].push(listener);
@@ -106,6 +109,7 @@ function browserWorker(session = {}, options = {}) {
     webRequest: {
       onBeforeRequest: event("beforeRequest"),
       onHeadersReceived: event("headersReceived"),
+      onSendHeaders: event("sendHeaders"),
     },
   };
   const context = vm.createContext({
@@ -118,16 +122,40 @@ function browserWorker(session = {}, options = {}) {
     fetch: async (url, init = {}) => {
       requests.push({ url: String(url), headers: { ...(init.headers || {}) } });
       if (String(url).endsWith("/rules")) {
+        rulesRequests += 1;
         if (options.offline) throw new Error("app offline");
+        if (options.rulesFailsOnce && rulesRequests === 1) throw new Error("startup rules unavailable");
+        if (options.rulesDelayMs) await new Promise((resolve) => setTimeout(resolve, options.rulesDelayMs));
         const fallback = { enabled: true, autoExts: ["ZIP", "EXE", "MD"], blockSites: [], blockAddresses: [] };
         return { ok: true, async json() { return structuredClone(options.rules || fallback); } };
+      }
+      const path = new URL(String(url)).pathname;
+      const payload = JSON.parse(init.body);
+      if (path === "/takeover/event") {
+        takeoverEvents.push(payload);
+        return { ok: true, async json() { return { ok: true }; } };
       }
       if (options.hangAdd) {
         return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
       }
-      posted.push(JSON.parse(init.body));
+      posted.push(payload);
       actions.push("post");
-      return { ok: true, async json() { return { ok: true }; } };
+      let data = { ok: true };
+      if (path === "/takeover/status") {
+        data = options.claimStore?.get(payload.claimId) || { ok: true, outcome: "missing" };
+      } else if (path === "/takeover/cancel") {
+        const current = options.claimStore?.get(payload.claimId);
+        data = current?.outcome === "accepted"
+          ? current
+          : { ok: true, outcome: "cancelled", reason: "browser resumed the original download" };
+        options.claimStore?.set(payload.claimId, data);
+      } else if (path === "/takeover") {
+        data = typeof options.takeoverResponse === "function"
+          ? options.takeoverResponse(payload)
+          : options.takeoverResponse || { ok: true, outcome: "accepted", gid: "site-auth-test" };
+        options.claimStore?.set(payload.claimId, data);
+      }
+      return { ok: true, async json() { return structuredClone(data); } };
     },
     setTimeout,
     structuredClone,
@@ -148,7 +176,7 @@ function browserWorker(session = {}, options = {}) {
     });
   }
 
-  return { actions, cancelled, erased, lastErrorReads: () => lastErrorReads, listeners, message, paused, posted, requests, resumed, session, uiOptions };
+  return { actions, cancelled, erased, lastErrorReads: () => lastErrorReads, listeners, message, paused, posted, requests, resumed, session, takeoverEvents, uiOptions };
 }
 
 async function waitFor(check, message) {
@@ -199,6 +227,7 @@ function browserDownload(overrides = {}) {
     url: "https://files.test/archive.zip",
     finalUrl: "https://files.test/archive.zip",
     filename: "/tmp/archive.zip",
+    mime: "application/zip",
     referrer: "",
     fileSize: -1,
     totalBytes: -1,
@@ -206,6 +235,38 @@ function browserDownload(overrides = {}) {
     startTime: new Date().toISOString(),
     ...overrides,
   };
+}
+
+async function recordAuthenticatedRequest(worker, item, overrides = {}) {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const requestId = overrides.requestId || `request-${item.id}`;
+  const url = item.finalUrl || item.url;
+  worker.listeners.sendHeaders[0]({
+    requestId,
+    url,
+    method: overrides.method || "GET",
+    requestHeaders: overrides.requestHeaders || [
+      { name: "Accept", value: "application/zip" },
+      { name: "Accept-Encoding", value: "gzip, br" },
+      { name: "Cookie", value: "session=secret-value" },
+      { name: "Range", value: "bytes=0-" },
+      { name: "Referer", value: item.referrer || "https://app.test/" },
+      { name: "User-Agent", value: "DownMan browser fixture" },
+    ],
+  });
+  worker.listeners.headersReceived[0]({
+    requestId,
+    url,
+    tabId: -1,
+    statusCode: 200,
+    responseHeaders: overrides.responseHeaders || [
+      { name: "Accept-Ranges", value: "bytes" },
+      { name: "Content-Disposition", value: `attachment; filename="${String(item.filename).split("/").pop()}"` },
+      { name: "Content-Length", value: String(overrides.contentLength || 16 * 1024 * 1024) },
+      { name: "Content-Type", value: item.mime || "application/octet-stream" },
+      { name: "ETag", value: '"fixture-etag"' },
+    ],
+  });
 }
 
 test("worker correlates the clicked player instead of choosing newer same-frame media", async () => {
@@ -375,6 +436,317 @@ test("configured JSON is captured with the browser-resolved filename", async () 
   assert.deepEqual(worker.cancelled, [61]);
 });
 
+test("opaque browser filenames carry MIME evidence for a safe extension", async () => {
+  const worker = browserWorker();
+  const opaque = "A".repeat(312);
+  worker.listeners.downloadCreated[0](browserDownload({
+    id: 62,
+    url: `https://photos.test/download/${opaque}`,
+    finalUrl: `https://photos.test/download/${opaque}`,
+    filename: `/tmp/${opaque}`,
+    mime: "application/zip",
+    fileSize: 8 * 1024 * 1024,
+    totalBytes: 8 * 1024 * 1024,
+  }));
+
+  await waitFor(() => worker.posted.length === 1, "opaque download was not captured");
+  assert.equal(worker.posted[0].options.contentType, "application/zip");
+  assert.deepEqual(worker.paused, [62]);
+  assert.deepEqual(worker.cancelled, [62]);
+});
+
+test("credentialed GET without byte ranges is canceled only after native acceptance", async () => {
+  const session = {};
+  const item = browserDownload({
+    id: 62,
+    url: "https://files.test/account/export",
+    finalUrl: "https://files.test/account/export",
+    filename: "/home/test/Downloads/account-export.zip",
+    referrer: "https://app.test/exports",
+    mime: "application/zip",
+    fileSize: -1,
+    totalBytes: -1,
+  });
+  const worker = browserWorker(session, {
+    downloads: [item],
+    rules: { enabled: true, authenticatedTakeover: true, autoExts: ["ZIP"], blockSites: [], blockAddresses: [] },
+  });
+  await recordAuthenticatedRequest(worker, item, {
+    responseHeaders: [
+      { name: "Content-Disposition", value: 'attachment; filename="account-export.zip"' },
+      { name: "Content-Length", value: String(16 * 1024 * 1024) },
+      { name: "Content-Type", value: "application/zip" },
+      { name: "ETag", value: '"fixture-etag"' },
+    ],
+  });
+  worker.listeners.downloadCreated[0](item);
+  await waitFor(() => worker.cancelled.length === 1, "accepted native transfer did not cancel browser copy");
+
+  const payload = worker.posted.find((entry) => entry.request?.headers);
+  assert.equal(payload.url, item.finalUrl);
+  assert.equal(payload.request.method, "GET");
+  assert.equal(payload.request.headers.some((entry) => entry.name === "cookie" && entry.value === "session=secret-value"), true);
+  assert.equal(payload.request.headers.some((entry) => entry.name === "accept-encoding" || entry.name === "range"), false);
+  assert.deepEqual(worker.actions, ["pause:62", "post", "cancel:62", "erase:62"]);
+  assert.deepEqual(worker.takeoverEvents.map((event) => event.stage), ["paused", "context", "native-negotiation", "native-result"]);
+  assert.equal(JSON.stringify(worker.takeoverEvents).includes("secret-value"), false);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(JSON.stringify(session).includes("secret-value"), false, "credentials must not enter session storage");
+});
+
+test("download stays paused while late response evidence arrives", async () => {
+  const item = browserDownload({
+    id: 68,
+    url: "https://files.test/account/late.zip",
+    finalUrl: "https://files.test/account/late.zip",
+    filename: "/home/test/Downloads/late.zip",
+  });
+  const worker = browserWorker({}, {
+    downloads: [item],
+    rules: { enabled: true, authenticatedTakeover: true, autoExts: ["ZIP"], blockSites: [], blockAddresses: [] },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  worker.listeners.sendHeaders[0]({
+    requestId: "late-response",
+    url: item.finalUrl,
+    method: "GET",
+    requestHeaders: [{ name: "Cookie", value: "session=late-secret" }],
+  });
+  worker.listeners.downloadCreated[0](item);
+  setTimeout(() => worker.listeners.headersReceived[0]({
+    requestId: "late-response",
+    url: item.finalUrl,
+    tabId: -1,
+    statusCode: 200,
+    responseHeaders: [
+      { name: "Content-Type", value: "application/zip" },
+      { name: "Content-Length", value: "4096" },
+    ],
+  }), 40);
+
+  await waitFor(() => worker.cancelled.includes(68), "late response evidence was not negotiated");
+  assert.deepEqual(worker.actions, ["pause:68", "post", "cancel:68", "erase:68"]);
+  assert.equal(worker.posted[0].request.headers.some((header) => header.value === "session=late-secret"), true);
+});
+
+test("first authenticated request survives delayed policy warm-up without persistence", async () => {
+  const session = {};
+  const item = browserDownload({
+    id: 70,
+    url: "https://files.test/account/startup.zip",
+    finalUrl: "https://files.test/account/startup.zip",
+    filename: "/home/test/Downloads/startup.zip",
+  });
+  const worker = browserWorker(session, {
+    downloads: [item],
+    rulesDelayMs: 50,
+    rules: { enabled: true, authenticatedTakeover: true, autoExts: ["ZIP"], blockSites: [], blockAddresses: [] },
+  });
+  worker.listeners.sendHeaders[0]({
+    requestId: "startup-policy",
+    url: item.finalUrl,
+    method: "GET",
+    requestHeaders: [{ name: "Cookie", value: "session=startup-secret" }],
+  });
+  worker.listeners.headersReceived[0]({
+    requestId: "startup-policy",
+    url: item.finalUrl,
+    tabId: -1,
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "application/zip" }],
+  });
+  worker.listeners.downloadCreated[0](item);
+
+  await waitFor(() => worker.cancelled.includes(70), "startup request was not taken over");
+  assert.equal(worker.posted[0].request.headers.some((header) => header.value === "session=startup-secret"), true);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(JSON.stringify(session).includes("startup-secret"), false);
+  assert.equal(JSON.stringify(worker.takeoverEvents).includes("startup-secret"), false);
+});
+
+test("authenticated request survives a failed startup policy fetch", async () => {
+  const session = {};
+  const item = browserDownload({
+    id: 71,
+    url: "https://files.test/account/recovered.zip",
+    finalUrl: "https://files.test/account/recovered.zip",
+    filename: "/home/test/Downloads/recovered.zip",
+  });
+  const worker = browserWorker(session, {
+    downloads: [item],
+    rulesFailsOnce: true,
+    rules: { enabled: true, authenticatedTakeover: true, autoExts: ["ZIP"], blockSites: [], blockAddresses: [] },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  worker.listeners.sendHeaders[0]({
+    requestId: "recovered-policy",
+    url: item.finalUrl,
+    method: "GET",
+    requestHeaders: [{ name: "Cookie", value: "session=recovered-secret" }],
+  });
+  worker.listeners.headersReceived[0]({
+    requestId: "recovered-policy",
+    url: item.finalUrl,
+    tabId: -1,
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "application/zip" }],
+  });
+  worker.listeners.downloadCreated[0](item);
+
+  await waitFor(() => worker.cancelled.includes(71), "request after failed warm-up was not taken over");
+  assert.equal(worker.posted[0].request.headers.some((header) => header.value === "session=recovered-secret"), true);
+  assert.deepEqual(worker.paused, [71]);
+  assert.equal(JSON.stringify(session).includes("recovered-secret"), false);
+});
+
+test("redirect credentials are never replayed to an unauthenticated final host", async () => {
+  const item = browserDownload({
+    id: 69,
+    url: "https://account.test/export",
+    finalUrl: "https://cdn.test/signed-export.zip?nonce=opaque",
+    filename: "/home/test/Downloads/signed-export.zip",
+  });
+  const worker = browserWorker({}, {
+    downloads: [item],
+    rules: { enabled: true, authenticatedTakeover: true, autoExts: ["ZIP"], blockSites: [], blockAddresses: [] },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  worker.listeners.sendHeaders[0]({
+    requestId: "redirect-chain",
+    url: item.url,
+    method: "GET",
+    requestHeaders: [{ name: "Cookie", value: "account=origin-secret" }],
+  });
+  worker.listeners.headersReceived[0]({
+    requestId: "redirect-chain",
+    url: item.url,
+    tabId: -1,
+    statusCode: 302,
+    responseHeaders: [],
+  });
+  worker.listeners.sendHeaders[0]({
+    requestId: "redirect-chain",
+    url: item.finalUrl,
+    method: "GET",
+    requestHeaders: [{ name: "Accept", value: "application/zip" }],
+  });
+  worker.listeners.headersReceived[0]({
+    requestId: "redirect-chain",
+    url: item.finalUrl,
+    tabId: -1,
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "application/zip" }],
+  });
+  worker.listeners.downloadCreated[0](item);
+
+  await waitFor(() => worker.cancelled.includes(69), "signed final URL was not handed off");
+  assert.equal(worker.posted[0].kind, "browser");
+  assert.equal(JSON.stringify(worker.posted).includes("origin-secret"), false);
+});
+
+test("worker restart cancels browser copy after native claim was accepted", async () => {
+  const item = browserDownload({
+    id: 65,
+    url: "https://files.test/private/archive",
+    finalUrl: "https://files.test/private/archive",
+    filename: "/home/test/Downloads/archive.zip",
+  });
+  const claimId = "browser-65-request-restart";
+  const session = {
+    dmBrowserDownloadStateV2: {
+      observed: [[65, { observedAt: Date.now(), takeoverClaimId: claimId, takeoverStartedAt: Date.now() }]],
+      captured: [65],
+    },
+  };
+  const claimStore = new Map([[claimId, { ok: true, outcome: "accepted", gid: "site-auth-restart" }]]);
+  const worker = browserWorker(session, { downloads: [item], claimStore });
+  await waitFor(() => worker.cancelled.includes(65), "accepted claim did not cancel browser copy after restart");
+
+  assert.equal(worker.posted.some((payload) => payload.claimId === claimId), true);
+  assert.equal(JSON.stringify(session).includes("Cookie"), false);
+  assert.equal(JSON.stringify(session).includes("secret"), false);
+  assert.equal(worker.erased.some((query) => query.id === 65), true);
+});
+
+test("worker restart resumes browser copy when native claim is missing", async () => {
+  const item = browserDownload({
+    id: 66,
+    url: "https://files.test/private/missing",
+    finalUrl: "https://files.test/private/missing",
+    filename: "/home/test/Downloads/missing.zip",
+  });
+  const session = {
+    dmBrowserDownloadStateV2: {
+      observed: [[66, { observedAt: Date.now(), takeoverClaimId: "browser-66-missing" }]],
+      captured: [66],
+    },
+  };
+  const worker = browserWorker(session, { downloads: [item], claimStore: new Map() });
+  await waitFor(() => worker.resumed.includes(66), "missing native claim did not resume browser copy");
+
+  assert.deepEqual(worker.cancelled, []);
+  assert.equal(worker.posted.some((payload) => payload.claimId === "browser-66-missing"), true);
+});
+
+test("failed native capability check resumes browser and imports its completed file", async () => {
+  const item = browserDownload({
+    id: 63,
+    url: "https://files.test/private/export",
+    finalUrl: "https://files.test/private/export",
+    referrer: "https://app.test/private",
+    filename: "/home/test/Downloads/private-export.zip",
+    mime: "application/zip",
+    fileSize: -1,
+    totalBytes: -1,
+  });
+  const worker = browserWorker({}, {
+    downloads: [item],
+    rules: { enabled: true, authenticatedTakeover: true, autoExts: ["ZIP"], blockSites: [], blockAddresses: [] },
+    takeoverResponse: { ok: true, outcome: "fallback", reason: "response mismatch" },
+  });
+  await recordAuthenticatedRequest(worker, item);
+  worker.listeners.downloadCreated[0](item);
+  await waitFor(() => worker.resumed.length === 1, "browser fallback was not resumed");
+  assert.deepEqual(worker.cancelled, []);
+  assert.deepEqual(worker.actions, ["pause:63", "post", "resume:63"]);
+  let suggested = 0;
+  worker.listeners.downloadFilename[0](item, () => { suggested += 1; });
+  await waitFor(() => suggested === 1, "browser-owned fallback did not release filename hook");
+  assert.deepEqual(worker.paused, [63], "terminal browser fallback must not be paused twice");
+
+  item.state = "complete";
+  item.endTime = new Date().toISOString();
+  item.fileSize = 167_171_199;
+  item.totalBytes = 167_171_199;
+  worker.listeners.downloadChanged[0]({ id: item.id, state: { current: "complete" } });
+  await waitFor(
+    () => worker.posted.some((payload) => payload.kind === "local"),
+    "browser fallback was not adopted",
+  );
+  assert.equal(worker.posted.find((payload) => payload.kind === "local").paths[0], item.filename);
+});
+
+test("credentialed POST stays browser-owned without exposing its request body", async () => {
+  const item = browserDownload({
+    id: 64,
+    url: "https://files.test/report/export",
+    finalUrl: "https://files.test/report/export",
+    filename: "/home/test/Downloads/report.zip",
+  });
+  const worker = browserWorker({}, {
+    downloads: [item],
+    rules: { enabled: true, authenticatedTakeover: true, autoExts: ["ZIP"], blockSites: [], blockAddresses: [] },
+  });
+  await recordAuthenticatedRequest(worker, item, { method: "POST" });
+  let suggested = 0;
+  const returned = worker.listeners.downloadFilename[0](item, () => { suggested += 1; });
+  assert.equal(returned, true);
+  await waitFor(() => suggested === 1, "POST fallback did not release the filename hook");
+  assert.deepEqual(worker.paused, [64]);
+  assert.deepEqual(worker.resumed, [64]);
+  assert.equal(worker.posted.length, 0);
+});
+
 test("small extensionless download remains entirely browser-owned", async () => {
   const worker = browserWorker();
   worker.listeners.downloadCreated[0](browserDownload({
@@ -382,6 +754,7 @@ test("small extensionless download remains entirely browser-owned", async () => 
     url: "https://files.test/download",
     finalUrl: "https://files.test/download",
     filename: "/tmp/download",
+    mime: "",
     fileSize: 4096,
     totalBytes: 4096,
   }));
@@ -466,6 +839,7 @@ test("onChanged captures an EXE after its redirect and filename resolve", async 
     url: "https://download.test/start",
     finalUrl: "https://cdn.test/setup.exe",
     filename: "/tmp/setup.exe",
+    mime: "",
     referrer: "https://download.test/",
     fileSize: -1,
   })];
@@ -536,6 +910,17 @@ test("successful handoff remains deduplicated when browser cancellation fails", 
   assert.deepEqual(worker.cancelled, [44]);
 });
 
+test("filename hook is released when browser cancellation fails", async () => {
+  const item = browserDownload({ id: 72 });
+  const worker = browserWorker({}, { cancelFails: true, downloads: [item] });
+  let suggested = 0;
+  worker.listeners.downloadFilename[0](item, () => { suggested += 1; });
+  await waitFor(() => suggested === 1, "failed cancellation did not release filename hook");
+
+  assert.equal(worker.posted.length, 1);
+  assert.deepEqual(worker.actions, ["pause:72", "post", "cancel:72"]);
+});
+
 test("browser restart events cannot capture completed or old history", async () => {
   const old = browserDownload({
     id: 45,
@@ -557,8 +942,9 @@ test("filename hook holds Chromium download until handoff and cancellation finis
   let suggested = 0;
   const returned = worker.listeners.downloadFilename[0](browserDownload({ id: 46 }), () => { suggested += 1; });
   assert.equal(returned, true);
-  await waitFor(() => suggested === 1, "filename hook did not release");
+  await waitFor(() => worker.cancelled.includes(46), "filename hook handoff did not cancel browser row");
 
+  assert.equal(suggested, 0, "a cancelled row must not receive a late filename suggestion");
   assert.deepEqual(worker.paused, [46]);
   assert.deepEqual(worker.actions, ["pause:46", "post", "cancel:46", "erase:46"]);
 });
@@ -575,8 +961,9 @@ test("tiny Markdown is handed off while Chromium filename finalization is held",
     totalBytes: 4096,
   });
   worker.listeners.downloadFilename[0](item, () => { suggested += 1; });
-  await waitFor(() => suggested === 1, "tiny Markdown filename hook did not finish");
+  await waitFor(() => worker.cancelled.includes(49), "tiny Markdown handoff did not cancel browser row");
 
+  assert.equal(suggested, 0);
   assert.equal(worker.posted.length, 1);
   assert.deepEqual(worker.cancelled, [49]);
   assert.deepEqual(worker.actions, ["pause:49", "post", "cancel:49", "erase:49"]);
@@ -586,8 +973,9 @@ test("callback runtime.lastError from late pause is consumed without console lea
   const worker = browserWorker({}, { callbackPauseError: true });
   let suggested = 0;
   worker.listeners.downloadFilename[0](browserDownload({ id: 52 }), () => { suggested += 1; });
-  await waitFor(() => suggested === 1, "callback-error filename hook did not finish");
+  await waitFor(() => worker.cancelled.includes(52), "callback-error handoff did not cancel browser row");
 
+  assert.equal(suggested, 0);
   assert.equal(worker.lastErrorReads(), 1);
   assert.equal(worker.posted.length, 1);
   assert.deepEqual(worker.cancelled, [52]);
@@ -635,9 +1023,10 @@ test("filename, created, and changed events share one capture transaction", asyn
   worker.listeners.downloadFilename[0](item, () => { suggested += 1; });
   worker.listeners.downloadCreated[0](item);
   worker.listeners.downloadChanged[0]({ id: 47, filename: { current: item.filename } });
-  await waitFor(() => suggested === 1, "filename hook did not finish");
+  await waitFor(() => worker.cancelled.includes(47), "shared capture transaction did not finish");
   await new Promise((resolve) => setTimeout(resolve, 20));
 
+  assert.equal(suggested, 0);
   assert.equal(worker.posted.length, 1);
   assert.deepEqual(worker.paused, [47]);
   assert.deepEqual(worker.cancelled, [47]);

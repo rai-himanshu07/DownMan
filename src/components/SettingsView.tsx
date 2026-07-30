@@ -102,6 +102,7 @@ export default function SettingsView() {
 
   // Browser interception rules
   const [rulesOn, setRulesOn] = useState(true);
+  const [authenticatedTakeover, setAuthenticatedTakeover] = useState(false);
   const [autoExts, setAutoExts] = useState("");
   const [blockSites, setBlockSites] = useState("");
   const [blockAddr, setBlockAddr] = useState("");
@@ -128,6 +129,7 @@ export default function SettingsView() {
   useEffect(() => {
     api.getRules().then((r) => {
       setRulesOn(r.enabled !== false);
+      setAuthenticatedTakeover(r.authenticatedTakeover === true);
       setAutoExts((r.autoExts || []).join(" "));
       setBlockSites((r.blockSites || []).join("\n"));
       setBlockAddr((r.blockAddresses || []).join("\n"));
@@ -261,24 +263,26 @@ export default function SettingsView() {
       .catch((error) => setSchedMsg(String(error)));
   }
 
-  function normalizedRules(enabled = rulesOn) {
+  function normalizedRules(enabled = rulesOn, takeover = authenticatedTakeover) {
     const split = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
     return {
       enabled,
+      authenticatedTakeover: takeover,
       autoExts: [...new Set(split(autoExts).map((s) => s.replace(/^\./, "").toUpperCase()))],
       blockSites: [...new Set(split(blockSites))],
       blockAddresses: [...new Set(split(blockAddr))],
     };
   }
 
-  function saveRules(enabled = rulesOn) {
-    api.setRules(normalizedRules(enabled))
+  function saveRules(enabled = rulesOn, takeover = authenticatedTakeover) {
+    api.setRules(normalizedRules(enabled, takeover))
       .then(() => setRulesMsg("Saved \u2014 the extension applies it within 15 seconds"))
       .catch(() => setRulesMsg("Save failed"));
   }
 
   function resetRules() {
     setRulesOn(true);
+    setAuthenticatedTakeover(false);
     setAutoExts("3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 DEB EXE GZ GZIP IMG ISO LZH M4A M4V MD MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT QT RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF WAV WMA WMV Z ZIP");
     setBlockSites("*.update.microsoft.com\ndownload.windowsupdate.com\n*.download.windowsupdate.com\nsiteseal.thawte.com\necom.cimetz.com\n*.voice2page.com");
     setBlockAddr("");
@@ -647,6 +651,7 @@ export default function SettingsView() {
         <h3 className="font-semibold">Browser interception</h3>
         <p className="text-sm text-slate-500">Rules the DownMan browser extension uses to decide which downloads to grab automatically.</p>
         <Toggle label="Automatically capture matching downloads from the browser" checked={rulesOn} onChange={setRulesOn} />
+        <Toggle label="Replay authenticated GET requests in DownMan" checked={authenticatedTakeover} onChange={(enabled) => { setAuthenticatedTakeover(enabled); saveRules(rulesOn, enabled); }} />
         <div>
           <label className="text-sm text-slate-400">Auto-download these file types</label>
           <textarea value={autoExts} onChange={(e) => setAutoExts(e.target.value)} placeholder="ISO ZIP MP4 PDF …"
@@ -824,6 +829,7 @@ export default function SettingsView() {
         <p className="text-sm text-slate-500">The extension intercepts URLs matching these rules and routes them through DownMan instead of the browser&apos;s own download.</p>
         <Toggle label="Enable URL interception" checked={rulesOn}
           onChange={(c) => { setRulesOn(c); saveRules(c); }} />
+        <Toggle label="Replay authenticated GET requests in DownMan" checked={authenticatedTakeover} onChange={(enabled) => { setAuthenticatedTakeover(enabled); saveRules(rulesOn, enabled); }} />
         <div>
           <label className="text-sm text-slate-400">Auto-intercept file extensions (space-separated)</label>
           <input value={autoExts} onChange={(e) => setAutoExts(e.target.value)}

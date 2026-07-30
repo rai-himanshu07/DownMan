@@ -17,7 +17,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test:media": "node --test tests/media-resolver.test.mjs tests/background-resolver.test.mjs tests/mse-probe.test.mjs",
+    "test:media": "node --test tests/media-resolver.test.mjs tests/media-dom.test.mjs tests/background-resolver.test.mjs tests/mse-probe.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "app": "tauri dev",

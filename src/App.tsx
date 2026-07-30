@@ -259,7 +259,7 @@ export default function App() {
       return null;
     }
   })();
-  const willAuto = !!(head && catDef && catDef.auto && catDef.dir);
+  const willAuto = !!(head && !head.forcePrompt && catDef && catDef.auto && catDef.dir);
 
   useEffect(() => {
     if (head && head.status === "ready" && willAuto && catDef) {

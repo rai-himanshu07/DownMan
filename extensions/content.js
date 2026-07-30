@@ -5,6 +5,7 @@ const Z = 2147483647;
 const TOP = window.top === window;
 const MEDIA_SCHEMA_VERSION = 2;
 const MediaResolver = globalThis.DownManMediaResolver;
+const MediaDom = globalThis.DownManMediaDom;
 // Verbose per-action diagnostics. Off for releases; flip to true and reload the
 // extension to trace media-intent/result/resolve decisions in the console.
 const DM_DEBUG = false;
@@ -114,7 +115,7 @@ function directFileFor(m) {
   const src = m.currentSrc || m.src || "";
   if (/^https?:/i.test(src) && DIRECT_FILE_RE.test(src)) return src;
   if (m.closest) {
-    const a = m.closest("a[href]");
+    const a = MediaDom.closestComposed(m, "a[href]");
     if (a) {
       const real = unwrapMediaUrl(a.href);
       if (/^https?:/i.test(real) && DIRECT_FILE_RE.test(real)) return real;
@@ -136,10 +137,10 @@ function mediaIdFor(media) {
 // permalink, so a video inside one belongs to that inner post, never the outer post.
 function nestedPostUnit(media, article) {
   if (!media || !article) return null;
-  let node = media.parentElement;
+  let node = MediaDom.composedParent(media);
   while (node && node !== article) {
     if (node.getAttribute?.("role") === "link") return node;
-    node = node.parentElement;
+    node = MediaDom.composedParent(node);
   }
   return null;
 }
@@ -147,7 +148,7 @@ function nestedPostUnit(media, article) {
 function nearbyPageUrls(media) {
   const ranked = new Map();
   const current = MediaResolver.pageIdentity(location.href);
-  const article = media.closest?.("article, [role='article']");
+  const article = MediaDom.closestComposed(media, "article, [role='article']");
   const mediaUnit = nestedPostUnit(media, article);
 
   function distanceToMedia(node) {
@@ -156,13 +157,13 @@ function nearbyPageUrls(media) {
     let depth = 0;
     while (currentNode) {
       mediaAncestors.set(currentNode, depth++);
-      currentNode = currentNode.parentElement;
+      currentNode = MediaDom.composedParent(currentNode);
     }
     currentNode = node;
     depth = 0;
     while (currentNode) {
       if (mediaAncestors.has(currentNode)) return depth + mediaAncestors.get(currentNode);
-      currentNode = currentNode.parentElement;
+      currentNode = MediaDom.composedParent(currentNode);
       depth += 1;
     }
     return Number.POSITIVE_INFINITY;
@@ -198,7 +199,7 @@ function nearbyPageUrls(media) {
   // embedded permalink is never attached to the outer video.
   function bindNearestStatus(scope) {
     if (!scope) return;
-    const links = [...scope.querySelectorAll("a[href]")]
+    const links = MediaDom.queryAll(scope, "a[href]", 128)
       .map((anchor) => {
         try {
           const identity = MediaResolver.pageIdentity(anchor.href, location.href);
@@ -219,7 +220,7 @@ function nearbyPageUrls(media) {
   if (mediaUnit && mediaUnit.tagName === "A" && mediaUnit.getAttribute("href")) {
     add(mediaUnit.getAttribute("href"), 38, true, mediaUnit, "quoted-link");
   } else if (!mediaUnit) {
-    const closestAnchor = media.closest?.("a[href]");
+    const closestAnchor = MediaDom.closestComposed(media, "a[href]");
     if (closestAnchor && !nestedPostUnit(closestAnchor, article)) add(closestAnchor.href, 32, true, closestAnchor, "ancestor");
   }
 
@@ -261,7 +262,7 @@ function mseEvidenceFor(media) {
 
 function mediaIntent(media, trigger) {
   const rect = media.getBoundingClientRect();
-  const owner = media.closest?.("article, [role='article']");
+  const owner = MediaDom.closestComposed(media, "article, [role='article']");
   const documentIdentity = MediaResolver.pageIdentity(location.href);
   const visibleWidth = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0));
   const visibleHeight = Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0));
@@ -283,7 +284,7 @@ function mediaIntent(media, trigger) {
     mediaKeys: mediaKeysFor(media),
     mseEvidence: mseEvidenceFor(media),
     contextKind: documentIdentity.specific ? "detail" : owner ? "collection" : "document",
-    ownerMediaCount: owner?.querySelectorAll?.("video, audio").length || 1,
+    ownerMediaCount: owner ? MediaDom.queryAll(owner, MediaDom.MEDIA_SELECTOR, 32).length || 1 : 1,
     element: media.tagName.toLowerCase(),
     currentSrc,
     sourceKind: /^https?:/i.test(currentSrc) ? "http" : /^blob:/i.test(currentSrc) ? "blob" : "empty",
@@ -475,13 +476,11 @@ document.addEventListener(
   "contextmenu",
   (e) => {
     const t = e.target;
-    let m = t && t.closest ? t.closest("video, audio") : null;
-    if (!m && t && t.tagName === "VIDEO") m = t;
-    if (!m) m = mediaAtPoint(e.clientX, e.clientY);
+    const m = MediaDom.mediaFromEvent(e, document, worthy);
     let wrapFile = null;
     if (t && t.closest) {
       // A media-viewer link in the click ancestry (e.g. a /media?url=… viewer wrapper).
-      const a = t.closest("a[href]");
+      const a = MediaDom.closestComposed(t, "a[href]");
       if (a) {
         const real = unwrapMediaUrl(a.href);
         if (/^https?:/i.test(real) && DIRECT_FILE_RE.test(real)) wrapFile = real;
@@ -639,38 +638,14 @@ function onKeyDown(e) {
 // never targets the media itself. Walk the full hit-test stack and
 // nearby containers to find the actual player under the pointer.
 function mediaAtPoint(x, y) {
-  const candidates = new Set();
-  const roots = new Set();
-  for (const node of document.elementsFromPoint(x, y)) {
-    if (isMedia(node)) candidates.add(node);
-    if (node.closest) {
-      const direct = node.closest("video, audio");
-      if (direct) candidates.add(direct);
-      const feed = node.closest("[role='article'], article");
-      if (feed) roots.add(feed);
-      let container = node;
-      for (let depth = 0; container && depth < 4; depth++, container = container.parentElement) {
-        if (container.querySelector) roots.add(container);
-      }
-    }
-  }
-  let scanned = 0;
-  for (const root of roots) {
-    if (scanned++ >= 6) break;
-    if (root.querySelectorAll) root.querySelectorAll("video, audio").forEach((media) => candidates.add(media));
-  }
-  const containing = [...candidates].filter((media) => {
-    if (!media.isConnected || !worthy(media)) return false;
-    const r = media.getBoundingClientRect();
-    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-  });
-  return containing.length === 1 ? containing[0] : null;
+  return MediaDom.mediaAtPoint(document, x, y, worthy);
 }
 
 function revealPlayingMedia(root) {
-  const items = [];
-  if (isMedia(root)) items.push(root);
-  if (root && root.querySelectorAll) root.querySelectorAll("video, audio").forEach((media) => items.push(media));
+  for (const nestedRoot of MediaDom.openRoots(root)) {
+    if (nestedRoot !== root && nestedRoot.host) observeMediaRoot(nestedRoot);
+  }
+  const items = MediaDom.queryAll(root, MediaDom.MEDIA_SELECTOR, 128);
   const playable = items.filter((media) => !media.paused && !media.ended && media.readyState >= 2 && worthy(media) && media !== suppressed);
   playable.forEach((media) => {
     observeMedia(media, "playing");
@@ -686,12 +661,12 @@ function revealPlayingMedia(root) {
 
 // Hover detection (delegated; cheap) + keep the button glued while scrolling.
 function isMedia(t) {
-  return t && (t.tagName === "VIDEO" || t.tagName === "AUDIO");
+  return MediaDom.isMedia(t);
 }
 document.addEventListener(
   "mouseover",
   (e) => {
-    const v = isMedia(e.target) ? e.target : null;
+    const v = MediaDom.mediaFromEvent(e, document, worthy);
     if (v && worthy(v)) {
       clearTimeout(hideT);
       showFor(v);
@@ -730,27 +705,26 @@ document.addEventListener(
 document.addEventListener(
   "mouseout",
   (e) => {
-    if (isMedia(e.target)) { suppressed = null; scheduleHide(); }
+    if (MediaDom.mediaFromEvent(e, document, () => true)) { suppressed = null; scheduleHide(); }
   },
   true
 );
 // Reveal the capture button on the media you actually start playing, then
 // let it fade if you don't reach for it.
-document.addEventListener(
-  "playing",
-  (e) => {
-    const v = isMedia(e.target) ? e.target : null;
-    if (!v || !worthy(v) || v === suppressed) return;
-    observeMedia(v, "playing");
-    clearTimeout(hideT);
-    showFor(v);
-    clearTimeout(window.__dmPlayHide);
-    window.__dmPlayHide = setTimeout(scheduleHide, 4000);
-  },
-  true
-);
-document.addEventListener("loadedmetadata", (e) => revealPlayingMedia(e.target), true);
-document.addEventListener("canplay", (e) => revealPlayingMedia(e.target), true);
+function onMediaPlaying(e) {
+  const v = MediaDom.mediaFromEvent(e, document, () => true);
+  if (!v || !worthy(v) || v === suppressed) return;
+  observeMedia(v, "playing");
+  clearTimeout(hideT);
+  showFor(v);
+  clearTimeout(window.__dmPlayHide);
+  window.__dmPlayHide = setTimeout(scheduleHide, 4000);
+}
+
+function onMediaReady(e) {
+  const media = MediaDom.mediaFromEvent(e, document, () => true);
+  revealPlayingMedia(media || e.target);
+}
 
 // Content scripts can arrive after autoplay has started, and SPA feeds add
 // players long after document_idle. Cover both without polling the whole page.
@@ -759,11 +733,16 @@ setTimeout(() => revealPlayingMedia(document), 800);
 let mutationFrame = 0;
 let mutationTimer = 0;
 const pendingMediaRoots = new Set();
-new MutationObserver((mutations) => {
+const observedMediaRoots = new WeakSet();
+
+function onMediaMutations(mutations) {
   for (const mutation of mutations) {
     mutation.addedNodes.forEach((node) => {
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       pendingMediaRoots.add(node);
+      for (const nestedRoot of MediaDom.openRoots(node)) {
+        if (nestedRoot !== node && nestedRoot.host) observeMediaRoot(nestedRoot);
+      }
     });
   }
   if (!mutationFrame) {
@@ -777,7 +756,21 @@ new MutationObserver((mutations) => {
     [...pendingMediaRoots].slice(-80).forEach(revealPlayingMedia);
     pendingMediaRoots.clear();
   }, 300);
-}).observe(document.documentElement, { childList: true, subtree: true });
+}
+
+function observeMediaRoot(root) {
+  if (!root || observedMediaRoots.has(root)) return;
+  observedMediaRoots.add(root);
+  root.addEventListener("playing", onMediaPlaying, true);
+  root.addEventListener("loadedmetadata", onMediaReady, true);
+  root.addEventListener("canplay", onMediaReady, true);
+  new MutationObserver(onMediaMutations).observe(root, { childList: true, subtree: true });
+  for (const nestedRoot of MediaDom.openRoots(root)) {
+    if (nestedRoot !== root && nestedRoot.host) observeMediaRoot(nestedRoot);
+  }
+}
+
+observeMediaRoot(document);
 window.addEventListener(
   "scroll",
   () => {

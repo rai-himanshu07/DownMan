@@ -172,6 +172,7 @@ test("a page URL alone requires an explicit user choice", () => {
 
 test("content page identity is canonical across X and Instagram URL variants", () => {
   const cases = [
+    ["https://www.reddit.com/r/foss/comments/1v9wk3n/title_slug/?share_id=tracking", "https://www.reddit.com/r/foss/comments/1v9wk3n/"],
     ["https://x.test/owner/status/123456789/photo/1?ref=feed", "https://x.test/owner/status/123456789/"],
     ["https://social.test/reels/DaoRKe8I0l4/?igsh=tracking", "https://social.test/reels/DaoRKe8I0l4/"],
     ["https://social.test/p/DZAVwXsk0Tr/?img_index=2", "https://social.test/p/DZAVwXsk0Tr/"],

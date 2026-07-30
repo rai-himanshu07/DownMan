@@ -27,11 +27,14 @@ Adopt a versioned, host-agnostic media resolver:
    unique nearest timestamp permalink; unrelated links elsewhere in an article are not media
    evidence. A pure URL-identity classifier canonicalizes common content routes and query identities
    without consulting the host name, so equivalent post and permalink variants collapse together.
+   Media discovery and identity traversal follow the composed tree: bounded open shadow roots are
+   queried and observed, ancestry crosses shadow hosts, and hover/context hit testing descends
+   through open-root overlays to the exact media element.
 2. The background records direct-media and HLS/DASH responses in a bounded candidate ledger. Each
    candidate retains its raw URL, a separate canonical deduplication key, frame/document context,
    content type, response size, timestamps, request type, and associated media IDs.
-   A small MAIN-world probe additionally observes `MediaSource` object URLs, media-like fetch/XHR
-   completions, and `SourceBuffer.appendBuffer` timing. It emits no media bodies. An MSE ownership
+   A small MAIN-world probe additionally observes `MediaSource` object URLs, passive Resource
+   Timing entries, and `SourceBuffer.appendBuffer` timing. It emits no media bodies. An MSE ownership
    signal may bind only a URL already present in the background's network ledger to the stable
    media-element ID, so page code cannot synthesize a downloadable candidate.
 3. File candidates expire after 10 minutes; volatile manifest/page candidates expire after 2
@@ -75,7 +78,7 @@ Adopt a versioned, host-agnostic media resolver:
 
 - Positive: the resolver handles changing site DOMs without adding website branches.
 - Positive: multi-video feeds, extensionless media, HLS/DASH, overlay-covered players, signed URLs,
-  iframes, and MV3 worker suspension share one deterministic pipeline.
+   iframes, open-shadow-root players, and MV3 worker suspension share one deterministic pipeline.
 - Positive: scorer and worker behavior are testable without contacting live websites.
 - Positive: shell page titles remain UI hints only; extractor metadata names media unless the user
    explicitly edits the filename.
@@ -87,3 +90,5 @@ Adopt a versioned, host-agnostic media resolver:
    extractors after partial media fragments have been intentionally excluded.
 - Negative: DRM-protected media remains unsupported, and an accepted aria2 task can still fail later
   if a signed URL expires after submission.
+- Negative: closed shadow roots cannot be inspected directly; their host must expose an HTTP source
+   or another independently bindable signal.

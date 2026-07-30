@@ -5,6 +5,51 @@ All notable changes to DownMan are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Add opt-in authenticated browser takeover for GET downloads. The extension correlates
+  request/response evidence, sends only the exact bounded request headers over the paired bridge,
+  and cancels the browser copy only after the native response and initial payload bytes validate.
+
+### Fixed
+
+- Stop calling Chromium's filename `suggest()` callback after DownMan has already canceled and
+  erased the provisional browser row, eliminating the extension-level `Invalid downloadId` error.
+  Fallback and cancellation-failure paths still release filename ownership normally.
+- Detect media inside open custom-element shadow roots with composed-tree ancestry, recursive
+  lifecycle observation, overlay-aware point hit testing, and composed context-menu paths. This
+  restores exact-player controls for players such as Reddit's `<shreddit-player>` without host
+  selectors, and canonicalizes `/comments/<id>/…` detail-page identities as bound fallbacks.
+- Stop wrapping every page `fetch` and XHR call in the MAIN-world MSE probe. Passive Resource
+  Timing now supplies bounded media ownership evidence, so unrelated site preload warnings are no
+  longer attributed to DownMan while the resolver's webRequest-only URL gate remains intact.
+- Bound generated and browser-provided output names below the filesystem's 255-byte component
+  limit with room for engine control/partial suffixes, preserving extensions and collision suffixes,
+  and use browser/probed MIME evidence for opaque extensionless downloads such as multi-photo archives.
+- Replace authenticated-download host lists with passive capability classification. Non-GET,
+  disabled, or unverified requests stay browser-owned and import after completion;
+  sign-in HTML masquerading as a file is rejected before native ownership or local import.
+- Pause configured browser downloads before waiting briefly for late response evidence, scope
+  credentials to the exact redirect hop with the final URL authoritative, prioritize Cookie and
+  Authorization inside the bounded header budget, and expose a secret-free in-memory takeover
+  trace so native rejection reasons are observable instead of silently resuming Chrome.
+- Stage a validated authenticated response in memory and show the normal confirmation sheet before
+  creating its task or output file. Cancel drops the prepared response and credentials; Download
+  later creates a paused native task. Authenticated prompts ignore remembered category auto-save
+  rules when global confirmations are enabled.
+- Preserve the first authenticated request when it wakes a fresh extension worker before `/rules`
+  finishes loading or after a failed policy warm-up leaves policy unknown. Bounded headers are
+  held only in memory until policy resolves and purged immediately if takeover is explicitly
+  disabled or remains unavailable; a terminal browser fallback is not paused or classified twice.
+
+### Security
+
+- Keep Cookie and Authorization values memory-only: they are never written to extension session
+  storage, aria2 sessions, SQLite/history, logs, or process arguments, and are dropped when the
+  one-shot native transfer ends. Redirects are rejected to prevent cross-origin credential replay.
+
 ## [1.2.0] — 2026-07-24
 
 ### Added

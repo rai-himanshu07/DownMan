@@ -21,6 +21,8 @@ export default function ConfirmDownload({ item, onDone }: { item: PendingItem; o
   const cats = useStore((s) => s.categories);
   const isSite = item.kind === "site" || item.kind === "stream" || item.kind === "media";
   const isBrowserLocal = item.kind === "browser-local";
+  const isBrowserAuth = item.kind === "browser-auth";
+  const probing = !isSite && item.status === "probing";
 
   useEffect(() => {
     api.info().then((i) => setBase(i.dir)).catch(() => {});
@@ -72,8 +74,8 @@ export default function ConfirmDownload({ item, onDone }: { item: PendingItem; o
         <div className="flex items-center gap-3 mb-1">
           <div className="w-9 h-9 rounded-xl bg-aurora-600 grid place-items-center shadow-glow text-white"><I.Logo /></div>
           <div>
-            <h2 id="confirm-download-title" className="text-lg font-semibold leading-5">{isSite ? "New video download" : "New download"}</h2>
-            <div className="text-xs text-slate-500">{isSite ? "Caught a video from your browser" : "Caught a download from your browser"}</div>
+            <h2 id="confirm-download-title" className="text-lg font-semibold leading-5">{isSite ? "New video download" : isBrowserAuth ? "Confirm authenticated download" : "New download"}</h2>
+            <div className="text-xs text-slate-500">{isSite ? "Caught a video from your browser" : isBrowserAuth ? "DownMan verified the browser response and is waiting to start" : "Caught a download from your browser"}</div>
           </div>
         </div>
 
@@ -140,8 +142,8 @@ export default function ConfirmDownload({ item, onDone }: { item: PendingItem; o
 
         <div className="flex justify-end gap-2 mt-4">
           <button className="btn-ghost" disabled={busy} onClick={cancel}>Cancel</button>
-          {!isSite && !isBrowserLocal && <button className="btn-ghost" disabled={busy} onClick={() => go(true)} title="Add but don't start yet">Download later</button>}
-          <button className="btn-primary" disabled={busy} onClick={() => go(false)}><I.Play className="w-4 h-4" /> {isBrowserLocal ? "Import" : "Download"}</button>
+          {!isSite && !isBrowserLocal && <button className="btn-ghost" disabled={busy || probing} onClick={() => go(true)} title="Add but don't start yet">Download later</button>}
+          <button className="btn-primary" disabled={busy || probing} onClick={() => go(false)}><I.Play className="w-4 h-4" /> {probing ? "Detecting…" : isBrowserLocal ? "Import" : "Download"}</button>
         </div>
       </div>
     </div>

@@ -25,11 +25,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Manager;
+use tokio::io::AsyncWriteExt;
 
 static ARIA2: OnceCell<Aria2> = OnceCell::new();
 static SITE_JOBS: OnceCell<Mutex<Vec<Value>>> = OnceCell::new();
 static SITE_PROCESSES: OnceCell<Mutex<HashMap<String, u32>>> = OnceCell::new();
 static SITE_CANCELLED: OnceCell<Mutex<HashSet<String>>> = OnceCell::new();
+static AUTH_TRANSFERS: OnceCell<Mutex<HashMap<String, AuthTransferControl>>> = OnceCell::new();
+static PENDING_AUTH_TRANSFERS: OnceCell<Mutex<HashMap<String, PreparedAuthenticatedTransfer>>> =
+    OnceCell::new();
+static TAKEOVER_CLAIMS: OnceCell<Mutex<HashMap<String, TakeoverClaimState>>> = OnceCell::new();
+static TAKEOVER_DIAGNOSTICS: OnceCell<Mutex<VecDeque<Value>>> = OnceCell::new();
 /// Process groups for legacy ffmpeg HLS downloads, so Quit cannot orphan them.
 static AUX_PROCESSES: OnceCell<Mutex<HashSet<u32>>> = OnceCell::new();
 static APP: OnceCell<tauri::AppHandle> = OnceCell::new();
@@ -602,6 +608,7 @@ fn rules() -> &'static Mutex<Value> {
 fn default_rules() -> Value {
     json!({
         "enabled": true,
+        "authenticatedTakeover": false,
         "autoExts": ["3GP","7Z","AAC","ACE","AIF","APK","ARJ","ASF","AVI","BIN","BZ2","DEB","EXE","GZ","GZIP","IMG","ISO","LZH","M4A","M4V","MD","MKV","MOV","MP3","MP4","MPA","MPE","MPEG","MPG","MSI","MSU","OGG","OGV","PDF","PLJ","PPS","PPT","QT","RA","RAR","RM","RMVB","SEA","SIT","SITX","TAR","TIF","TIFF","WAV","WMA","WMV","Z","ZIP"],
         "blockSites": ["*.update.microsoft.com","download.windowsupdate.com","*.download.windowsupdate.com","siteseal.thawte.com","ecom.cimetz.com","*.voice2page.com"],
         "blockAddresses": []
@@ -2253,30 +2260,79 @@ fn reserved() -> &'static Mutex<HashSet<String>> {
 /// Choose a save name in `dir` that collides with neither an existing file nor an
 /// in-flight download, then reserve it. Returns just the file name (for aria2 `out`).
 /// This is what stops batch downloads with the same name from overwriting each other.
+const FILESYSTEM_NAME_MAX_BYTES: usize = 255;
+const MAX_OUTPUT_FILENAME_BYTES: usize = FILESYSTEM_NAME_MAX_BYTES - 15;
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn normalized_output_filename(filename: &str) -> String {
+    let component = filename.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let component = component.replace('\0', "_");
+    if component.is_empty() || matches!(component.as_str(), "." | "..") {
+        "download".into()
+    } else {
+        component
+    }
+}
+
+fn bounded_output_filename(filename: &str, duplicate: Option<usize>) -> String {
+    let duplicate = duplicate
+        .map(|number| format!(" ({number})"))
+        .unwrap_or_default();
+    let (stem, extension) = match filename.rfind('.') {
+        Some(index) if index > 0 => (&filename[..index], &filename[index..]),
+        _ => (filename, ""),
+    };
+    let max_extension = MAX_OUTPUT_FILENAME_BYTES
+        .saturating_sub(duplicate.len())
+        .saturating_sub(1);
+    let extension = truncate_utf8_bytes(extension, max_extension);
+    let max_stem = MAX_OUTPUT_FILENAME_BYTES
+        .saturating_sub(duplicate.len())
+        .saturating_sub(extension.len());
+    let stem = truncate_utf8_bytes(stem, max_stem);
+    format!("{stem}{duplicate}{extension}")
+}
+
+fn output_filename_with_content_type(filename: &str, content_type: Option<&str>) -> String {
+    let mut filename = normalized_output_filename(filename);
+    if std::path::Path::new(&filename).extension().is_none()
+        && let Some(extension) = content_type
+            .map(str::to_lowercase)
+            .as_deref()
+            .and_then(ext_for_ctype)
+    {
+        filename.push('.');
+        filename.push_str(extension);
+    }
+    bounded_output_filename(&filename, None)
+}
+
 fn unique_out(dir: &std::path::Path, filename: &str) -> String {
     std::fs::create_dir_all(dir).ok();
-    let fallback = "download".to_string();
-    let filename = if filename.trim().is_empty() {
-        fallback.as_str()
-    } else {
-        filename
-    };
-    let (stem, ext) = match filename.rfind('.') {
-        Some(i) if i > 0 => (filename[..i].to_string(), filename[i..].to_string()),
-        _ => (filename.to_string(), String::new()),
-    };
+    let filename = normalized_output_filename(filename);
     let taken = |name: &str| -> bool {
         let full = dir.join(name).display().to_string();
         std::path::Path::new(&full).exists()
+            || std::path::Path::new(&format!("{full}.dm-auth")).exists()
             || reserved()
                 .lock()
                 .map(|s| s.contains(&full))
                 .unwrap_or(false)
     };
-    let mut name = filename.to_string();
+    let mut name = bounded_output_filename(&filename, None);
     let mut n = 1;
     while taken(&name) && n < 10000 {
-        name = format!("{stem} ({n}){ext}");
+        name = bounded_output_filename(&filename, Some(n));
         n += 1;
     }
     if let Ok(mut s) = reserved().lock() {
@@ -2468,6 +2524,11 @@ async fn probe_url(url: String, referer: Option<String>) -> (Option<String>, u64
     let mut filename = None;
     let mut size = 0u64;
     if let Ok(resp) = req.send().await {
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(String::from);
         if let Some(cl) = resp.headers().get(reqwest::header::CONTENT_LENGTH) {
             size = cl.to_str().ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         }
@@ -2476,8 +2537,17 @@ async fn probe_url(url: String, referer: Option<String>) -> (Option<String>, u64
         {
             filename = cd_filename(s);
         }
+        if filename.is_none() && content_type.as_deref().and_then(ext_for_ctype).is_some() {
+            filename = Some(output_filename_with_content_type(
+                &url_filename(&url),
+                content_type.as_deref(),
+            ));
+        }
     }
-    (filename, size)
+    (
+        filename.map(|name| output_filename_with_content_type(&name, None)),
+        size,
+    )
 }
 
 /// HEAD the URL and report whether the server serves media/binary content. Used as a
@@ -2703,7 +2773,7 @@ fn ext_for_ctype(ct: &str) -> Option<&'static str> {
         "audio/opus" => "opus",
         "audio/webm" => "weba",
         "application/pdf" => "pdf",
-        "application/zip" => "zip",
+        "application/zip" | "application/x-zip" | "application/x-zip-compressed" => "zip",
         _ => return None,
     })
 }
@@ -2737,6 +2807,23 @@ fn browser_import_source(path: &str) -> Result<std::path::PathBuf, String> {
     Ok(source)
 }
 
+fn validate_browser_file_content(source: &std::path::Path, name: &str) -> Result<(), String> {
+    let extension = std::path::Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if !matches!(extension.as_str(), "html" | "htm")
+        && file_looks_html(&source.display().to_string())
+    {
+        return Err(
+            "The browser received a sign-in web page instead of the requested file. Sign in again and start a fresh download."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn queue_browser_file(path: &str, source_url: &str) -> Result<String, String> {
     let source = browser_import_source(path)?;
     let name = source
@@ -2745,6 +2832,7 @@ fn queue_browser_file(path: &str, source_url: &str) -> Result<String, String> {
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "browser file has no usable name".to_string())?
         .to_string();
+    validate_browser_file_content(&source, &name)?;
     let source_path = source.display().to_string();
     if let Ok(items) = pending().lock()
         && let Some(existing) = items.iter().find(|item| {
@@ -2789,6 +2877,7 @@ fn import_browser_file(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "browser file has no usable name".to_string())?
         .to_string();
+    validate_browser_file_content(&source, &original_name)?;
     let name = match requested_name
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -2973,6 +3062,19 @@ fn site_cancelled() -> &'static Mutex<HashSet<String>> {
 }
 
 fn signal_site_process(id: &str, signal: &str) -> Result<(), String> {
+    if let Some(control) = auth_transfers()
+        .lock()
+        .ok()
+        .and_then(|transfers| transfers.get(id).cloned())
+    {
+        match signal {
+            "STOP" => control.paused.store(true, Ordering::Relaxed),
+            "CONT" => control.paused.store(false, Ordering::Relaxed),
+            "KILL" | "TERM" => control.cancelled.store(true, Ordering::Relaxed),
+            _ => return Err("unsupported authenticated transfer signal".into()),
+        }
+        return Ok(());
+    }
     let pid = site_processes()
         .lock()
         .ok()
@@ -3796,11 +3898,7 @@ fn unique_ytdlp_stem(dir: &std::path::Path, name: &str) -> (String, String) {
     let base = ytdlp_out_stem(name);
     let mut index = 0;
     loop {
-        let stem = if index == 0 {
-            base.clone()
-        } else {
-            format!("{base} ({index})")
-        };
+        let stem = bounded_output_filename(&base, (index > 0).then_some(index));
         let prefix = format!("{stem}.");
         let exists = std::fs::read_dir(dir)
             .ok()
@@ -4579,6 +4677,11 @@ fn handle_media_bridge(value: &Value) -> Result<String, String> {
 struct EngineProc(#[allow(dead_code)] Mutex<Option<Child>>);
 
 fn terminate_owned_process_groups() {
+    if let Ok(transfers) = auth_transfers().lock() {
+        for control in transfers.values() {
+            control.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
     let mut pids: HashSet<u32> = site_processes()
         .lock()
         .map(|processes| processes.values().copied().collect())
@@ -5705,9 +5808,910 @@ fn start_engine() -> Result<Child, String> {
 
 const MAX_BRIDGE_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_BRIDGE_WORKERS: usize = 32;
-const BRIDGE_PROTOCOL_VERSION: u32 = 2;
+const BRIDGE_PROTOCOL_VERSION: u32 = 3;
 const BRIDGE_PAIRING_WINDOW_MS: u64 = 60_000;
+const MAX_TAKEOVER_HEADERS: usize = 64;
+const MAX_TAKEOVER_HEADER_BYTES: usize = 64 * 1024;
 static BRIDGE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct BrowserRequestHeader {
+    name: String,
+    value: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct BrowserReplayRequest {
+    method: String,
+    url: String,
+    headers: Vec<BrowserRequestHeader>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct BrowserResponseEvidence {
+    status_code: u16,
+    content_type: String,
+    content_length: u64,
+    content_disposition: String,
+    content_encoding: String,
+    accept_ranges: String,
+    etag: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct BrowserTakeoverRequest {
+    claim_id: String,
+    url: String,
+    filename: String,
+    content_type: String,
+    request: BrowserReplayRequest,
+    response: BrowserResponseEvidence,
+}
+
+fn replay_header_allowed(name: &str) -> bool {
+    !matches!(
+        name,
+        "accept-encoding"
+            | "connection"
+            | "content-length"
+            | "host"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "range"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    ) && !name.starts_with("proxy-")
+}
+
+fn takeover_headers(
+    headers: &[BrowserRequestHeader],
+) -> Result<reqwest::header::HeaderMap, String> {
+    if headers.len() > MAX_TAKEOVER_HEADERS {
+        return Err("browser supplied too many request headers".into());
+    }
+    let mut total_bytes = 0usize;
+    let mut output = reqwest::header::HeaderMap::new();
+    for header in headers {
+        let name = header.name.trim().to_ascii_lowercase();
+        total_bytes = total_bytes
+            .saturating_add(name.len())
+            .saturating_add(header.value.len());
+        if total_bytes > MAX_TAKEOVER_HEADER_BYTES {
+            return Err("browser request headers are too large".into());
+        }
+        if !replay_header_allowed(&name) {
+            return Err("browser request contains a non-replayable header".into());
+        }
+        let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| "browser request contains an invalid header name".to_string())?;
+        let value = reqwest::header::HeaderValue::from_str(&header.value)
+            .map_err(|_| "browser request contains an invalid header value".to_string())?;
+        output.append(name, value);
+    }
+    Ok(output)
+}
+
+fn validate_takeover_request(
+    request: &BrowserTakeoverRequest,
+) -> Result<reqwest::header::HeaderMap, String> {
+    if request.claim_id.is_empty()
+        || request.claim_id.len() > 128
+        || !request
+            .claim_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err("browser takeover claim is invalid".into());
+    }
+    if request.request.method != "GET" {
+        return Err("browser request method cannot be replayed".into());
+    }
+    if request.url != request.request.url {
+        return Err("browser request URL does not match its response".into());
+    }
+    let parsed = reqwest::Url::parse(&request.url)
+        .map_err(|_| "browser request URL is invalid".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("browser request URL is not HTTP".into());
+    }
+    if !(200..300).contains(&request.response.status_code) {
+        return Err("browser response was not downloadable".into());
+    }
+    let headers = takeover_headers(&request.request.headers)?;
+    if !headers.contains_key(reqwest::header::COOKIE)
+        && !headers.contains_key(reqwest::header::AUTHORIZATION)
+    {
+        return Err("browser request has no transferable authentication".into());
+    }
+    Ok(headers)
+}
+
+fn signature_kind(filename: &str, content_type: &str) -> Option<&'static str> {
+    let extension = std::path::Path::new(filename)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match (extension.as_str(), content_type.as_str()) {
+        ("zip", _) | (_, "application/zip" | "application/x-zip-compressed") => Some("zip"),
+        ("pdf", _) | (_, "application/pdf") => Some("pdf"),
+        ("jpg" | "jpeg", _) | (_, "image/jpeg") => Some("jpeg"),
+        ("png", _) | (_, "image/png") => Some("png"),
+        ("gif", _) | (_, "image/gif") => Some("gif"),
+        ("7z", _) | (_, "application/x-7z-compressed") => Some("7z"),
+        ("rar", _) | (_, "application/vnd.rar" | "application/x-rar-compressed") => Some("rar"),
+        ("gz" | "gzip", _) | (_, "application/gzip" | "application/x-gzip") => Some("gzip"),
+        _ => None,
+    }
+}
+
+fn validate_takeover_prefix(
+    prefix: &[u8],
+    filename: &str,
+    content_type: &str,
+) -> Result<(), String> {
+    if prefix.is_empty() {
+        return Err("authenticated response had an empty body".into());
+    }
+    let extension = std::path::Path::new(filename)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(extension.as_str(), "html" | "htm")
+        && matches!(
+            media_payload_issue_from_prefix(prefix),
+            Some(MediaPayloadIssue::Html)
+        )
+    {
+        return Err("authenticated response was a web page, not the requested file".into());
+    }
+    let matches = match signature_kind(filename, content_type) {
+        Some("zip") => {
+            prefix.starts_with(b"PK\x03\x04")
+                || prefix.starts_with(b"PK\x05\x06")
+                || prefix.starts_with(b"PK\x07\x08")
+        }
+        Some("pdf") => prefix.starts_with(b"%PDF-"),
+        Some("jpeg") => prefix.starts_with(&[0xff, 0xd8, 0xff]),
+        Some("png") => prefix.starts_with(b"\x89PNG\r\n\x1a\n"),
+        Some("gif") => prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a"),
+        Some("7z") => prefix.starts_with(b"7z\xbc\xaf\x27\x1c"),
+        Some("rar") => prefix.starts_with(b"Rar!\x1a\x07"),
+        Some("gzip") => prefix.starts_with(&[0x1f, 0x8b]),
+        Some(_) | None => true,
+    };
+    matches
+        .then_some(())
+        .ok_or_else(|| "authenticated response signature did not match the requested file".into())
+}
+
+#[derive(Clone)]
+struct AuthTransferControl {
+    cancelled: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct TakeoverClaimState {
+    outcome: String,
+    gid: String,
+    reason: String,
+    updated_at: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct TakeoverResponseMeta {
+    total: u64,
+    filename: String,
+    content_type: String,
+    etag: String,
+    resumable: bool,
+}
+
+struct AuthenticatedTransfer {
+    gid: String,
+    client: reqwest::Client,
+    url: String,
+    headers: reqwest::header::HeaderMap,
+    meta: TakeoverResponseMeta,
+    completed: u64,
+    response: reqwest::Response,
+    file: tokio::fs::File,
+    temp_path: std::path::PathBuf,
+    final_path: std::path::PathBuf,
+    control: AuthTransferControl,
+}
+
+struct PreparedAuthenticatedTransfer {
+    client: reqwest::Client,
+    url: String,
+    headers: reqwest::header::HeaderMap,
+    meta: TakeoverResponseMeta,
+    initial_bytes: Vec<u8>,
+    response: reqwest::Response,
+}
+
+fn auth_transfers() -> &'static Mutex<HashMap<String, AuthTransferControl>> {
+    AUTH_TRANSFERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pending_auth_transfers() -> &'static Mutex<HashMap<String, PreparedAuthenticatedTransfer>> {
+    PENDING_AUTH_TRANSFERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn takeover_claims() -> &'static Mutex<HashMap<String, TakeoverClaimState>> {
+    TAKEOVER_CLAIMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn takeover_diagnostics() -> &'static Mutex<VecDeque<Value>> {
+    TAKEOVER_DIAGNOSTICS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn diagnostic_text(value: Option<&Value>, max_chars: usize) -> String {
+    value
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn record_takeover_diagnostic(value: &Value) {
+    let event = json!({
+        "at": now_ms() as u64,
+        "downloadId": value.get("downloadId").and_then(Value::as_i64).unwrap_or(-1),
+        "stage": diagnostic_text(value.get("stage"), 48),
+        "method": diagnostic_text(value.get("method"), 12),
+        "hasContext": value.get("hasContext").and_then(Value::as_bool).unwrap_or(false),
+        "hasCredentials": value.get("hasCredentials").and_then(Value::as_bool).unwrap_or(false),
+        "hasResponse": value.get("hasResponse").and_then(Value::as_bool).unwrap_or(false),
+        "outcome": diagnostic_text(value.get("outcome"), 24),
+        "reason": diagnostic_text(value.get("reason"), 240),
+    });
+    if let Ok(mut events) = takeover_diagnostics().lock() {
+        events.push_back(event.clone());
+        while events.len() > 64 {
+            events.pop_front();
+        }
+    }
+    eprintln!(
+        "DownMan takeover: id={} stage={} outcome={} reason={}",
+        event["downloadId"], event["stage"], event["outcome"], event["reason"]
+    );
+}
+
+fn takeover_claim_json(state: &TakeoverClaimState) -> Value {
+    json!({
+        "ok": true,
+        "outcome": state.outcome,
+        "gid": state.gid,
+        "reason": state.reason
+    })
+}
+
+fn takeover_claim_status(claim_id: &str) -> Value {
+    let Ok(mut claims) = takeover_claims().lock() else {
+        return json!({ "ok": true, "outcome": "missing" });
+    };
+    claims.retain(|_, state| state.updated_at.elapsed() < Duration::from_secs(10 * 60));
+    claims
+        .get(claim_id)
+        .map(takeover_claim_json)
+        .unwrap_or_else(|| json!({ "ok": true, "outcome": "missing" }))
+}
+
+async fn cancel_takeover_claim(claim_id: &str) -> Value {
+    let state = takeover_claims().lock().ok().and_then(|mut claims| {
+        let state = claims.get_mut(claim_id)?;
+        if state.outcome == "pending" {
+            state.cancelled.store(true, Ordering::Relaxed);
+            state.outcome = "cancelled".into();
+            state.reason = "browser resumed the original download".into();
+            state.updated_at = Instant::now();
+        }
+        Some(state.clone())
+    });
+    let Some(state) = state else {
+        return json!({ "ok": true, "outcome": "missing" });
+    };
+    takeover_claim_json(&state)
+}
+
+async fn wait_for_takeover_cancellation(cancelled: &AtomicBool) {
+    while !cancelled.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn content_type_base(value: &str) -> &str {
+    value.split(';').next().unwrap_or("").trim()
+}
+
+fn content_types_compatible(expected: &str, actual: &str) -> bool {
+    let expected = content_type_base(expected);
+    let actual = content_type_base(actual);
+    expected.is_empty()
+        || actual.is_empty()
+        || expected.eq_ignore_ascii_case(actual)
+        || expected.eq_ignore_ascii_case("application/octet-stream")
+        || actual.eq_ignore_ascii_case("application/octet-stream")
+}
+
+fn response_header(response: &reqwest::Response, name: reqwest::header::HeaderName) -> String {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn validate_takeover_response(
+    response: &reqwest::Response,
+    request: &BrowserTakeoverRequest,
+) -> Result<TakeoverResponseMeta, String> {
+    if response.status() != reqwest::StatusCode::OK {
+        return Err("authenticated source did not return a complete file".into());
+    }
+    let actual_type = response_header(response, reqwest::header::CONTENT_TYPE);
+    let expected_type = if request.response.content_type.trim().is_empty() {
+        request.content_type.as_str()
+    } else {
+        request.response.content_type.as_str()
+    };
+    if !content_types_compatible(expected_type, &actual_type) {
+        return Err("authenticated response type did not match the browser response".into());
+    }
+    if content_type_base(&actual_type).eq_ignore_ascii_case("text/html")
+        && !content_type_base(expected_type).eq_ignore_ascii_case("text/html")
+    {
+        return Err("authenticated response was a web page, not the requested file".into());
+    }
+    let content_encoding = response_header(response, reqwest::header::CONTENT_ENCODING);
+    if !content_encoding.is_empty() && !content_encoding.eq_ignore_ascii_case("identity") {
+        return Err("authenticated response used an unsupported content encoding".into());
+    }
+    let accept_ranges = response_header(response, reqwest::header::ACCEPT_RANGES);
+    let resumable = accept_ranges
+        .split(',')
+        .any(|value| value.trim().eq_ignore_ascii_case("bytes"));
+    let actual_length = response.content_length().unwrap_or(0);
+    let comparable_browser_length = request.response.content_encoding.trim().is_empty()
+        || request
+            .response
+            .content_encoding
+            .eq_ignore_ascii_case("identity");
+    if comparable_browser_length
+        && request.response.content_length > 0
+        && actual_length > 0
+        && request.response.content_length != actual_length
+    {
+        return Err("authenticated response size did not match the browser response".into());
+    }
+    let total = actual_length.max(request.response.content_length);
+    let etag = response_header(response, reqwest::header::ETAG);
+    if !request.response.etag.is_empty() && !etag.is_empty() && request.response.etag != etag {
+        return Err("authenticated response identity did not match the browser response".into());
+    }
+    let content_disposition = response_header(response, reqwest::header::CONTENT_DISPOSITION);
+    let filename = cd_filename(&content_disposition)
+        .or_else(|| cd_filename(&request.response.content_disposition))
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| request.filename.clone());
+    let filename = if filename.trim().is_empty() {
+        url_filename(&request.url)
+    } else {
+        filename
+    };
+    Ok(TakeoverResponseMeta {
+        total,
+        filename: output_filename_with_content_type(&filename, Some(&actual_type)),
+        content_type: actual_type,
+        etag,
+        resumable,
+    })
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, u64)> {
+    let value = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = value.split_once('/')?;
+    let (start, _) = range.split_once('-')?;
+    Some((start.parse().ok()?, total.parse().ok()?))
+}
+
+async fn send_takeover_request(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &reqwest::header::HeaderMap,
+    resume_at: Option<u64>,
+    etag: &str,
+) -> Result<reqwest::Response, String> {
+    let mut request = client
+        .get(url)
+        .headers(headers.clone())
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
+    if let Some(offset) = resume_at {
+        request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        if !etag.is_empty() && !etag.starts_with("W/") {
+            request = request.header(reqwest::header::IF_RANGE, etag);
+        }
+    }
+    request
+        .send()
+        .await
+        .map_err(|_| "native authenticated connection failed".to_string())
+}
+
+fn validate_resume_response(
+    response: &reqwest::Response,
+    completed: u64,
+    total: u64,
+    etag: &str,
+) -> Result<(), String> {
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err("authenticated source refused a safe resume".into());
+    }
+    let content_range = response_header(response, reqwest::header::CONTENT_RANGE);
+    if parse_content_range(&content_range) != Some((completed, total)) {
+        return Err("authenticated source returned a mismatched byte range".into());
+    }
+    let resumed_etag = response_header(response, reqwest::header::ETAG);
+    if !etag.is_empty() && !resumed_etag.is_empty() && etag != resumed_etag {
+        return Err("authenticated source changed during resume".into());
+    }
+    let encoding = response_header(response, reqwest::header::CONTENT_ENCODING);
+    if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
+        return Err("authenticated resume used an unsupported content encoding".into());
+    }
+    Ok(())
+}
+
+impl AuthenticatedTransfer {
+    async fn stream_body(&mut self) -> Result<u64, String> {
+        let mut retry_count = 0u32;
+        let mut sample_at = Instant::now();
+        let mut sample_bytes = self.completed;
+        loop {
+            while self.control.paused.load(Ordering::Relaxed) {
+                if self.control.cancelled.load(Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if self.control.cancelled.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            match self.response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if self.meta.total > 0
+                        && self.completed.saturating_add(chunk.len() as u64) > self.meta.total
+                    {
+                        return Err("authenticated response exceeded its declared size".into());
+                    }
+                    self.file
+                        .write_all(&chunk)
+                        .await
+                        .map_err(|_| "could not write authenticated download".to_string())?;
+                    self.completed = self.completed.saturating_add(chunk.len() as u64);
+                    let elapsed = sample_at.elapsed();
+                    if elapsed >= Duration::from_millis(400)
+                        || (self.meta.total > 0 && self.completed == self.meta.total)
+                    {
+                        let speed = ((self.completed.saturating_sub(sample_bytes)) as f64
+                            / elapsed.as_secs_f64().max(0.001))
+                            as u64;
+                        update_site_job(&self.gid, |job| {
+                            job["completedLength"] = json!(self.completed.to_string());
+                            job["downloadSpeed"] = json!(speed.to_string());
+                        });
+                        sample_at = Instant::now();
+                        sample_bytes = self.completed;
+                    }
+                }
+                Ok(None) if self.meta.total == 0 || self.completed == self.meta.total => {
+                    return Ok(self.completed);
+                }
+                Ok(None) | Err(_) => {
+                    if !self.meta.resumable
+                        || self.meta.total == 0
+                        || self.completed == 0
+                        || self.completed >= self.meta.total
+                        || retry_count >= 3
+                    {
+                        return Err("native authenticated transfer was interrupted".into());
+                    }
+                    retry_count += 1;
+                    tokio::time::sleep(Duration::from_millis(250 * (1 << (retry_count - 1)))).await;
+                    let resumed = send_takeover_request(
+                        &self.client,
+                        &self.url,
+                        &self.headers,
+                        Some(self.completed),
+                        &self.meta.etag,
+                    )
+                    .await?;
+                    validate_resume_response(
+                        &resumed,
+                        self.completed,
+                        self.meta.total,
+                        &self.meta.etag,
+                    )?;
+                    self.response = resumed;
+                }
+            }
+        }
+    }
+
+    async fn run(mut self) {
+        let result = self.stream_body().await;
+        let flush_result = self.file.flush().await;
+        let Self {
+            gid,
+            meta,
+            file,
+            temp_path,
+            final_path,
+            ..
+        } = self;
+        drop(file);
+        if let Ok(mut transfers) = auth_transfers().lock() {
+            transfers.remove(&gid);
+        }
+        match result {
+            Ok(completed)
+                if flush_result.is_ok() && (meta.total == 0 || completed == meta.total) =>
+            {
+                if std::fs::hard_link(&temp_path, &final_path).is_ok() {
+                    let _ = std::fs::remove_file(&temp_path);
+                    update_site_job(&gid, |job| {
+                        job["status"] = json!("complete");
+                        job["totalLength"] = json!(completed.to_string());
+                        job["completedLength"] = json!(completed.to_string());
+                        job["downloadSpeed"] = json!("0");
+                        job["files"][0]["path"] = json!(final_path.display().to_string());
+                        job["files"][0]["length"] = json!(completed.to_string());
+                    });
+                } else {
+                    let _ = std::fs::remove_file(&temp_path);
+                    update_site_job(&gid, |job| {
+                        job["status"] = json!("error");
+                        job["downloadSpeed"] = json!("0");
+                        job["errorMessage"] = json!("could not finalize authenticated download");
+                    });
+                }
+            }
+            Err(error) if error == "cancelled" => {
+                let _ = std::fs::remove_file(&temp_path);
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp_path);
+                update_site_job(&gid, |job| {
+                    job["status"] = json!("error");
+                    job["downloadSpeed"] = json!("0");
+                    job["errorMessage"] = json!(error);
+                });
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(&temp_path);
+                update_site_job(&gid, |job| {
+                    job["status"] = json!("error");
+                    job["downloadSpeed"] = json!("0");
+                    job["errorMessage"] = json!("authenticated download was incomplete");
+                });
+            }
+        }
+        unreserve(&final_path.display().to_string());
+    }
+}
+
+async fn start_prepared_authenticated_transfer(
+    prepared: PreparedAuthenticatedTransfer,
+    requested_dir: Option<&str>,
+    requested_name: Option<&str>,
+    paused: bool,
+) -> Result<String, String> {
+    let PreparedAuthenticatedTransfer {
+        client,
+        url,
+        headers,
+        meta,
+        initial_bytes,
+        response,
+    } = prepared;
+    let output_name = requested_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| output_filename_with_content_type(name, Some(&meta.content_type)))
+        .unwrap_or_else(|| meta.filename.clone());
+    let destination_dir = requested_dir
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            if ORGANIZE.load(Ordering::Relaxed) {
+                category_of(&output_name).1
+            } else {
+                download_dir()
+            }
+        });
+    std::fs::create_dir_all(&destination_dir)
+        .map_err(|_| "could not create authenticated download folder".to_string())?;
+    let output_name = unique_out(&destination_dir, &output_name);
+    let final_path = destination_dir.join(&output_name);
+    let temp_path = std::path::PathBuf::from(format!("{}.dm-auth", final_path.display()));
+    let mut file = match tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp_path)
+        .await
+    {
+        Ok(file) => file,
+        Err(_) => {
+            unreserve(&final_path.display().to_string());
+            return Err("could not allocate authenticated download output".into());
+        }
+    };
+    if file.write_all(&initial_bytes).await.is_err() || file.flush().await.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&temp_path);
+        unreserve(&final_path.display().to_string());
+        return Err("could not write authenticated download".into());
+    }
+    let gid = format!("site-auth-{}", now_ms());
+    let control = AuthTransferControl {
+        cancelled: Arc::new(AtomicBool::new(false)),
+        paused: Arc::new(AtomicBool::new(paused)),
+    };
+    let job = json!({
+        "gid": gid,
+        "status": if paused { "paused" } else { "active" },
+        "addedAt": now_ms() as u64,
+        "totalLength": meta.total.to_string(),
+        "completedLength": initial_bytes.len().to_string(),
+        "downloadSpeed": "0",
+        "uploadSpeed": "0",
+        "connections": "1",
+        "dir": destination_dir.display().to_string(),
+        "files": [{
+            "path": final_path.display().to_string(),
+            "length": meta.total.to_string(),
+            "uris": [{ "uri": url }]
+        }],
+        "dmKind": "browser-auth",
+        "dmTitle": output_name,
+        "dmTotalEstimated": false
+    });
+    let registered = auth_transfers()
+        .lock()
+        .map_err(|_| "authenticated transfer registry is unavailable".to_string())
+        .and_then(|mut transfers| {
+            let mut jobs = site_jobs()
+                .lock()
+                .map_err(|_| "download list is unavailable".to_string())?;
+            transfers.insert(gid.clone(), control.clone());
+            jobs.push(job);
+            Ok(())
+        });
+    if let Err(error) = registered {
+        drop(file);
+        let _ = std::fs::remove_file(&temp_path);
+        unreserve(&final_path.display().to_string());
+        return Err(error);
+    }
+    mark_download_added(&gid);
+    if requested_dir.is_some()
+        && let Ok(mut no_move) = no_organize().lock()
+    {
+        no_move.insert(gid.clone());
+    }
+    let worker_gid = gid.clone();
+    tauri::async_runtime::spawn(
+        AuthenticatedTransfer {
+            gid: worker_gid,
+            client,
+            url,
+            headers,
+            meta,
+            completed: initial_bytes.len() as u64,
+            response,
+            file,
+            temp_path,
+            final_path,
+            control,
+        }
+        .run(),
+    );
+    Ok(gid)
+}
+
+fn queue_authenticated_confirmation(
+    prepared: PreparedAuthenticatedTransfer,
+) -> Result<String, String> {
+    let id = format!("pend-auth-{}", now_ms());
+    let filename = prepared.meta.filename.clone();
+    let size = prepared.meta.total;
+    let category = category_of(&filename).0;
+    let source_url = prepared.url.clone();
+    pending_auth_transfers()
+        .lock()
+        .map_err(|_| "authenticated confirmation registry is unavailable".to_string())?
+        .insert(id.clone(), prepared);
+    let pending_item = json!({
+        "id": id,
+        "url": source_url,
+        "kind": "browser-auth",
+        "filename": filename,
+        "size": size.to_string(),
+        "category": category,
+        "status": "ready",
+        "forcePrompt": true
+    });
+    if let Err(error) = pending()
+        .lock()
+        .map_err(|_| "download confirmation list is unavailable".to_string())
+        .map(|mut items| items.push(pending_item))
+    {
+        if let Ok(mut transfers) = pending_auth_transfers().lock() {
+            transfers.remove(&id);
+        }
+        return Err(error);
+    }
+    notify("DownMan — confirm authenticated download", &filename);
+    focus_main();
+    Ok(id)
+}
+
+async fn start_authenticated_takeover(
+    request: BrowserTakeoverRequest,
+    negotiation_cancelled: Arc<AtomicBool>,
+) -> Result<String, String> {
+    let headers = validate_takeover_request(&request)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| "native authenticated client is unavailable".to_string())?;
+    let mut response = tokio::select! {
+        result = send_takeover_request(&client, &request.url, &headers, None, "") => result?,
+        _ = wait_for_takeover_cancellation(&negotiation_cancelled) => {
+            return Err("browser takeover was cancelled".into());
+        }
+    };
+    let meta = validate_takeover_response(&response, &request)?;
+    let mut initial_bytes = Vec::new();
+    while initial_bytes.len() < 8192
+        && (meta.total == 0 || (initial_bytes.len() as u64) < meta.total)
+    {
+        let chunk = tokio::select! {
+            result = response.chunk() => result
+                .map_err(|_| "native authenticated response could not be read".to_string())?,
+            _ = wait_for_takeover_cancellation(&negotiation_cancelled) => {
+                return Err("browser takeover was cancelled".into());
+            }
+        };
+        let Some(chunk) = chunk else {
+            if meta.total == 0 && !initial_bytes.is_empty() {
+                break;
+            }
+            return Err("authenticated response ended before its declared size".into());
+        };
+        initial_bytes.extend_from_slice(&chunk);
+    }
+    validate_takeover_prefix(&initial_bytes, &meta.filename, &meta.content_type)?;
+    if meta.total > 0 && initial_bytes.len() as u64 > meta.total {
+        return Err("authenticated response exceeded its declared size".into());
+    }
+    if negotiation_cancelled.load(Ordering::Relaxed) {
+        return Err("browser takeover was cancelled".into());
+    }
+    let prepared = PreparedAuthenticatedTransfer {
+        client,
+        url: request.url,
+        headers,
+        meta,
+        initial_bytes,
+        response,
+    };
+    if ASK_BEFORE.load(Ordering::Relaxed) {
+        queue_authenticated_confirmation(prepared)
+    } else {
+        start_prepared_authenticated_transfer(prepared, None, None, false).await
+    }
+}
+
+async fn handle_takeover_claim(value: Value) -> Value {
+    let request: BrowserTakeoverRequest = match serde_json::from_value(value) {
+        Ok(request) => request,
+        Err(_) => {
+            return json!({
+                "ok": true,
+                "outcome": "fallback",
+                "reason": "browser takeover request was invalid"
+            });
+        }
+    };
+    if let Some(existing) = takeover_claims()
+        .lock()
+        .ok()
+        .and_then(|claims| claims.get(&request.claim_id).cloned())
+    {
+        return takeover_claim_json(&existing);
+    }
+    let pending = TakeoverClaimState {
+        outcome: "pending".into(),
+        gid: String::new(),
+        reason: String::new(),
+        updated_at: Instant::now(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    if let Ok(mut claims) = takeover_claims().lock() {
+        claims.insert(request.claim_id.clone(), pending.clone());
+    }
+    let enabled = rules()
+        .lock()
+        .ok()
+        .and_then(|rules| rules.get("authenticatedTakeover").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let claim_id = request.claim_id.clone();
+    let state = if !enabled {
+        TakeoverClaimState {
+            outcome: "fallback".into(),
+            gid: String::new(),
+            reason: "authenticated takeover is disabled".into(),
+            updated_at: Instant::now(),
+            cancelled: pending.cancelled.clone(),
+        }
+    } else {
+        match start_authenticated_takeover(request, pending.cancelled.clone()).await {
+            Ok(gid) if pending.cancelled.load(Ordering::Relaxed) => {
+                cancel_pending(gid);
+                TakeoverClaimState {
+                    outcome: "cancelled".into(),
+                    gid: String::new(),
+                    reason: "browser resumed the original download".into(),
+                    updated_at: Instant::now(),
+                    cancelled: pending.cancelled.clone(),
+                }
+            }
+            Ok(gid) => TakeoverClaimState {
+                outcome: "accepted".into(),
+                gid,
+                reason: String::new(),
+                updated_at: Instant::now(),
+                cancelled: pending.cancelled.clone(),
+            },
+            Err(reason) => TakeoverClaimState {
+                outcome: if pending.cancelled.load(Ordering::Relaxed) {
+                    "cancelled".into()
+                } else {
+                    "fallback".into()
+                },
+                gid: String::new(),
+                reason,
+                updated_at: Instant::now(),
+                cancelled: pending.cancelled.clone(),
+            },
+        }
+    };
+    if let Ok(mut claims) = takeover_claims().lock() {
+        claims.insert(claim_id, state.clone());
+    }
+    takeover_claim_json(&state)
+}
 
 struct BridgeWorkerGuard;
 
@@ -5902,9 +6906,32 @@ fn handle_bridge_request(mut req: tiny_http::Request) {
         );
         return;
     }
+    if path == "/takeover/diagnostics" && req.method() == &tiny_http::Method::Get {
+        let events = takeover_diagnostics()
+            .lock()
+            .map(|events| events.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let out = json!({ "events": events }).to_string();
+        let json_ct =
+            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+        let _ = req.respond(
+            tiny_http::Response::from_string(out)
+                .with_header(cors)
+                .with_header(json_ct),
+        );
+        return;
+    }
     let known_post = matches!(
         path.as_str(),
-        "/rules" | "/grab" | "/formats" | "/action" | "/add"
+        "/rules"
+            | "/grab"
+            | "/formats"
+            | "/action"
+            | "/add"
+            | "/takeover"
+            | "/takeover/status"
+            | "/takeover/cancel"
+            | "/takeover/event"
     ) && req.method() == &tiny_http::Method::Post;
     if !known_post {
         let _ = req.respond(
@@ -5947,6 +6974,48 @@ fn handle_bridge_request(mut req: tiny_http::Request) {
     let json_ct =
         tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
 
+    if path == "/takeover/event" && req.method() == &tiny_http::Method::Post {
+        record_takeover_diagnostic(&v);
+        let _ = req.respond(
+            tiny_http::Response::from_string("{\"ok\":true}")
+                .with_header(cors)
+                .with_header(json_ct),
+        );
+        return;
+    }
+
+    if path == "/takeover/status" && req.method() == &tiny_http::Method::Post {
+        let claim_id = v.get("claimId").and_then(Value::as_str).unwrap_or("");
+        let response = takeover_claim_status(claim_id);
+        let _ = req.respond(
+            tiny_http::Response::from_string(response.to_string())
+                .with_header(cors)
+                .with_header(json_ct),
+        );
+        return;
+    }
+
+    if path == "/takeover/cancel" && req.method() == &tiny_http::Method::Post {
+        let claim_id = v.get("claimId").and_then(Value::as_str).unwrap_or("");
+        let response = tauri::async_runtime::block_on(cancel_takeover_claim(claim_id));
+        let _ = req.respond(
+            tiny_http::Response::from_string(response.to_string())
+                .with_header(cors)
+                .with_header(json_ct),
+        );
+        return;
+    }
+
+    if path == "/takeover" && req.method() == &tiny_http::Method::Post {
+        let response = tauri::async_runtime::block_on(handle_takeover_claim(v));
+        let _ = req.respond(
+            tiny_http::Response::from_string(response.to_string())
+                .with_header(cors)
+                .with_header(json_ct),
+        );
+        return;
+    }
+
     if path == "/action" && req.method() == &tiny_http::Method::Post {
         let action = v.get("action").and_then(Value::as_str).unwrap_or("");
         let gid = v
@@ -5971,12 +7040,19 @@ fn handle_bridge_request(mut req: tiny_http::Request) {
     // POST /rules { enabled } -> keep the extension's quick toggle and the
     // in-app Browser interception setting on one persisted source of truth.
     if path == "/rules" && req.method() == &tiny_http::Method::Post {
-        if let Some(enabled) = v.get("enabled").and_then(|value| value.as_bool()) {
-            if let Ok(mut current) = rules().lock() {
-                current["enabled"] = json!(enabled);
-            }
-            save_rules();
+        if let Some(enabled) = v.get("enabled").and_then(|value| value.as_bool())
+            && let Ok(mut current) = rules().lock()
+        {
+            current["enabled"] = json!(enabled);
         }
+        if let Some(enabled) = v
+            .get("authenticatedTakeover")
+            .and_then(|value| value.as_bool())
+            && let Ok(mut current) = rules().lock()
+        {
+            current["authenticatedTakeover"] = json!(enabled);
+        }
+        save_rules();
         let out = rules()
             .lock()
             .map(|r| r.to_string())
@@ -6133,7 +7209,12 @@ fn handle_bridge_request(mut req: tiny_http::Request) {
             .and_then(|name| name.rsplit(['/', '\\']).next())
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .map(String::from);
+            .map(|name| {
+                output_filename_with_content_type(
+                    name,
+                    opts.get("contentType").and_then(Value::as_str),
+                )
+            });
         // Smart routing: choose the engine by evidence (URL shape, DOM context,
         // then a content-type probe) instead of defaulting unknowns to yt-dlp.
         let routing = if kind == "browser" {
@@ -6737,6 +7818,10 @@ async fn remove(gid: String) -> Result<(), String> {
             .lock()
             .map(|p| p.contains_key(&gid))
             .unwrap_or(false)
+            || auth_transfers()
+                .lock()
+                .map(|transfers| transfers.contains_key(&gid))
+                .unwrap_or(false)
         {
             if let Ok(mut cancelled) = site_cancelled().lock() {
                 cancelled.insert(gid.clone());
@@ -6744,6 +7829,9 @@ async fn remove(gid: String) -> Result<(), String> {
             let _ = signal_site_process(&gid, "KILL");
             if let Ok(mut processes) = site_processes().lock() {
                 processes.remove(&gid);
+            }
+            if let Ok(mut transfers) = auth_transfers().lock() {
+                transfers.remove(&gid);
             }
         }
         if let Ok(mut jobs) = site_jobs().lock() {
@@ -6789,6 +7877,12 @@ async fn retry_download(gid: String, cookies: Option<String>) -> Result<String, 
                     .cloned()
             })
             .ok_or_else(|| "media job not found".to_string())?;
+        if job.get("dmKind").and_then(Value::as_str) == Some("browser-auth") {
+            return Err(
+                "Browser authentication is no longer available; start a fresh browser download."
+                    .into(),
+            );
+        }
         let url = url_of_task(&job);
         if url.is_empty() {
             return Err("no source url".into());
@@ -6884,16 +7978,20 @@ async fn retry_download(gid: String, cookies: Option<String>) -> Result<String, 
         .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(download_dir);
-    let preferred_name = retry_filename(&task, &url);
+    let referer = task
+        .get("options")
+        .and_then(|value| value.get("referer"))
+        .and_then(Value::as_str)
+        .map(String::from);
+    let preferred_name = probe_url(url.clone(), referer.clone())
+        .await
+        .0
+        .unwrap_or_else(|| retry_filename(&task, &url));
     let out = unique_out(&dir, &preferred_name);
     let mut options = serde_json::Map::new();
     options.insert("dir".into(), json!(dir.display().to_string()));
     options.insert("out".into(), json!(out));
-    if let Some(referer) = task
-        .get("options")
-        .and_then(|value| value.get("referer"))
-        .and_then(|value| value.as_str())
-    {
+    if let Some(referer) = referer {
         options.insert("referer".into(), json!(referer));
     }
     let new_gid = c
@@ -7063,7 +8161,9 @@ async fn clear_cache() -> Result<Value, String> {
             }
             let full = path.display().to_string();
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let is_temp = name.ends_with(".dm-new") || name.ends_with(".dm-new.aria2");
+            let is_temp = name.ends_with(".dm-new")
+                || name.ends_with(".dm-new.aria2")
+                || name.ends_with(".dm-auth");
             let is_ctrl = name.ends_with(".aria2");
             if !is_temp && !is_ctrl {
                 continue;
@@ -7630,6 +8730,28 @@ async fn confirm_pending(
             },
         );
     }
+    if kind == "browser-auth" {
+        let prepared = pending_auth_transfers()
+            .lock()
+            .map_err(|_| "authenticated confirmation registry is unavailable".to_string())?
+            .remove(&id)
+            .ok_or_else(|| "authenticated download confirmation expired".to_string())?;
+        return start_prepared_authenticated_transfer(
+            prepared,
+            if dir.trim().is_empty() {
+                None
+            } else {
+                Some(dir.as_str())
+            },
+            if filename.trim().is_empty() {
+                None
+            } else {
+                Some(filename.as_str())
+            },
+            paused,
+        )
+        .await;
+    }
     if url.is_empty() {
         return Err("no url".into());
     }
@@ -7762,6 +8884,9 @@ fn cancel_pending(id: String) {
     if let Ok(mut p) = pending().lock() {
         p.retain(|x| x.get("id").and_then(|i| i.as_str()) != Some(id.as_str()));
     }
+    if let Ok(mut transfers) = pending_auth_transfers().lock() {
+        transfers.remove(&id);
+    }
 }
 
 /// Native folder picker for choosing a custom save location.
@@ -7874,6 +8999,10 @@ async fn delete_file(gid: String) -> Result<(), String> {
     // Capture the full record (all files + torrent info) before removing it.
     let mut rec = take_history_value(&gid);
     if gid.starts_with("site-") {
+        let _ = signal_site_process(&gid, "KILL");
+        if let Ok(mut transfers) = auth_transfers().lock() {
+            transfers.remove(&gid);
+        }
         if let Ok(mut jobs) = site_jobs().lock() {
             if rec.is_none() {
                 rec = jobs
@@ -10203,6 +11332,7 @@ mod tests {
 
     #[test]
     fn category_auto_capture_tracks_additions_without_enabling_all_defaults() {
+        assert_eq!(default_rules()["authenticatedTakeover"], false);
         let previous = json!([
             {"name":"Images","exts":["png"],"folder":"Images"},
             {"name":"Other","exts":["json"],"folder":"Other"}
@@ -10355,6 +11485,285 @@ mod tests {
                 strong_etag: None,
             }
         ));
+    }
+
+    #[test]
+    fn authenticated_takeover_accepts_only_bounded_get_credentials() {
+        let request = BrowserTakeoverRequest {
+            claim_id: "browser-17-request-4".into(),
+            url: "https://files.test/export".into(),
+            request: BrowserReplayRequest {
+                method: "GET".into(),
+                url: "https://files.test/export".into(),
+                headers: vec![
+                    BrowserRequestHeader {
+                        name: "cookie".into(),
+                        value: "session=secret".into(),
+                    },
+                    BrowserRequestHeader {
+                        name: "referer".into(),
+                        value: "https://app.test/".into(),
+                    },
+                ],
+            },
+            response: BrowserResponseEvidence {
+                status_code: 200,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let headers = validate_takeover_request(&request).unwrap();
+        assert_eq!(
+            headers.get(reqwest::header::COOKIE).unwrap(),
+            "session=secret"
+        );
+
+        let mut post = request.clone();
+        post.request.method = "POST".into();
+        assert!(validate_takeover_request(&post).is_err());
+
+        let mut mismatched = request.clone();
+        mismatched.request.url = "https://other.test/export".into();
+        assert!(validate_takeover_request(&mismatched).is_err());
+
+        let mut forbidden = request;
+        forbidden.request.headers.push(BrowserRequestHeader {
+            name: "Range".into(),
+            value: "bytes=0-".into(),
+        });
+        assert!(validate_takeover_request(&forbidden).is_err());
+    }
+
+    #[test]
+    fn authenticated_takeover_rejects_login_pages_and_signature_mismatches() {
+        assert!(
+            validate_takeover_prefix(b"PK\x03\x04payload", "export.zip", "application/zip").is_ok()
+        );
+        assert!(
+            validate_takeover_prefix(
+                b"<!doctype html><title>Sign in</title>",
+                "export.zip",
+                "text/html"
+            )
+            .is_err()
+        );
+        assert!(validate_takeover_prefix(b"not a zip", "export.zip", "application/zip").is_err());
+        assert!(validate_takeover_prefix(b"%PDF-1.7", "report.pdf", "application/pdf").is_ok());
+    }
+
+    #[test]
+    fn takeover_diagnostics_discard_unrecognized_secret_fields() {
+        takeover_diagnostics().lock().unwrap().clear();
+        record_takeover_diagnostic(&json!({
+            "downloadId": 42,
+            "stage": "context",
+            "method": "GET",
+            "hasContext": true,
+            "hasCredentials": true,
+            "hasResponse": false,
+            "url": "https://files.test/export?token=secret-value",
+            "headers": [{ "name": "Cookie", "value": "session=secret-value" }]
+        }));
+        let event = takeover_diagnostics()
+            .lock()
+            .unwrap()
+            .back()
+            .cloned()
+            .unwrap();
+        assert_eq!(event["downloadId"], 42);
+        assert_eq!(event["stage"], "context");
+        assert_eq!(event["hasCredentials"], true);
+        assert!(!event.to_string().contains("secret-value"));
+        takeover_diagnostics().lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn authenticated_takeover_requires_confirmation_and_honors_download_later() {
+        let body = b"PK\x03\x04authenticated archive payload".to_vec();
+        let spawn_fixture = |claim_id: &str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let expected_body = body.clone();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let read = stream.read(&mut chunk).unwrap();
+                    request.extend_from_slice(&chunk[..read]);
+                    if read == 0 || request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                assert!(request.contains("cookie: session=fixture-secret"));
+                assert!(request.contains("accept-encoding: identity"));
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=account.zip\r\nETag: \"fixture\"\r\nConnection: close\r\n\r\n";
+                stream.write_all(headers.as_bytes()).unwrap();
+                stream.write_all(&expected_body).unwrap();
+            });
+            let url = format!("http://{address}/account/export");
+            let request = BrowserTakeoverRequest {
+                claim_id: claim_id.to_string(),
+                url: url.clone(),
+                filename: "opaque".into(),
+                content_type: "application/zip".into(),
+                request: BrowserReplayRequest {
+                    method: "GET".into(),
+                    url,
+                    headers: vec![BrowserRequestHeader {
+                        name: "Cookie".into(),
+                        value: "session=fixture-secret".into(),
+                    }],
+                },
+                response: BrowserResponseEvidence {
+                    status_code: 200,
+                    content_type: "application/zip".into(),
+                    content_disposition: "attachment; filename=account.zip".into(),
+                    etag: "\"fixture\"".into(),
+                    ..Default::default()
+                },
+            };
+            (request, server)
+        };
+        set_confirm_downloads(true);
+
+        let (cancel_request, cancel_server) = spawn_fixture("browser-confirm-cancel");
+        let cancel_id =
+            start_authenticated_takeover(cancel_request, Arc::new(AtomicBool::new(false)))
+                .await
+                .unwrap();
+        assert!(cancel_id.starts_with("pend-auth-"));
+        let cancel_item = pending()
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|item| item.get("id").and_then(Value::as_str) == Some(&cancel_id))
+            .cloned()
+            .unwrap();
+        assert_eq!(cancel_item["kind"], "browser-auth");
+        assert_eq!(cancel_item["forcePrompt"], true);
+        assert!(!cancel_item.to_string().contains("fixture-secret"));
+        assert!(
+            pending_auth_transfers()
+                .lock()
+                .unwrap()
+                .contains_key(&cancel_id)
+        );
+        cancel_pending(cancel_id.clone());
+        assert!(
+            !pending_auth_transfers()
+                .lock()
+                .unwrap()
+                .contains_key(&cancel_id)
+        );
+        assert!(
+            !pending()
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|item| item.get("id").and_then(Value::as_str) == Some(&cancel_id))
+        );
+        cancel_server.join().unwrap();
+
+        let (confirm_request, confirm_server) = spawn_fixture("browser-confirm-start");
+        let pending_id =
+            start_authenticated_takeover(confirm_request, Arc::new(AtomicBool::new(false)))
+                .await
+                .unwrap();
+        let root = std::env::temp_dir().join(format!("downman-auth-stream-{}", now_ms()));
+        std::fs::create_dir_all(&root).unwrap();
+        let final_path = root.join("chosen-name.zip");
+        let gid = confirm_pending(
+            pending_id.clone(),
+            "chosen-name.zip".into(),
+            root.display().to_string(),
+            true,
+        )
+        .await;
+        let gid = gid.unwrap();
+        assert!(
+            !pending_auth_transfers()
+                .lock()
+                .unwrap()
+                .contains_key(&pending_id)
+        );
+        assert_eq!(
+            site_jobs()
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|job| job.get("gid").and_then(Value::as_str) == Some(&gid))
+                .and_then(|job| job.get("status"))
+                .and_then(Value::as_str),
+            Some("paused")
+        );
+        assert!(!final_path.exists());
+        resume(gid.clone()).await.unwrap();
+        for _ in 0..100 {
+            let complete = site_jobs()
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|job| job.get("gid").and_then(Value::as_str) == Some(&gid))
+                .and_then(|job| job.get("status"))
+                .and_then(Value::as_str)
+                == Some("complete");
+            if complete {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(std::fs::read(&final_path).unwrap(), body);
+        let recorded_job = site_jobs()
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|job| job.get("gid").and_then(Value::as_str) == Some(&gid))
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            recorded_job.get("status").and_then(Value::as_str),
+            Some("complete")
+        );
+        assert!(!recorded_job.to_string().contains("fixture-secret"));
+        remove(gid).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        confirm_server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_job_pause_resume_and_remove_use_memory_control() {
+        let gid = format!("site-auth-control-{}", now_ms());
+        let control = AuthTransferControl {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+        };
+        auth_transfers()
+            .lock()
+            .unwrap()
+            .insert(gid.clone(), control.clone());
+        site_jobs().lock().unwrap().push(json!({
+            "gid": gid,
+            "status": "active",
+            "files": [{ "path": "/tmp/auth-control", "uris": [] }],
+            "dmKind": "browser-auth"
+        }));
+
+        pause(gid.clone()).await.unwrap();
+        assert!(control.paused.load(Ordering::Relaxed));
+        resume(gid.clone()).await.unwrap();
+        assert!(!control.paused.load(Ordering::Relaxed));
+        remove(gid.clone()).await.unwrap();
+        assert!(control.cancelled.load(Ordering::Relaxed));
+        assert!(
+            !site_jobs()
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|job| job.get("gid").and_then(Value::as_str) == Some(&gid))
+        );
     }
 
     #[test]
@@ -10633,6 +12042,20 @@ mod tests {
     }
 
     #[test]
+    fn browser_import_rejects_html_masquerading_as_an_archive() {
+        let path = std::env::temp_dir().join(format!(
+            "downman-browser-login-{}-{}.zip",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::write(&path, b"<!doctype html><html><title>Sign in</title></html>").unwrap();
+        let error = validate_browser_file_content(&path, "drive-download.zip").unwrap_err();
+        assert!(error.contains("sign-in web page"));
+        assert!(validate_browser_file_content(&path, "saved.html").is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn stream_and_torrent_detection() {
         assert!(is_stream_manifest("https://x.com/live/master.m3u8?tok=1"));
         assert!(is_stream_manifest("https://x.com/vod.mpd"));
@@ -10900,6 +12323,41 @@ mod tests {
         let normal = json!({ "files": [{ "path": "/tmp/custom-vlc.exe" }] });
         assert_eq!(retry_filename(&malformed, url), "vlc-3.0.12-win64.exe");
         assert_eq!(retry_filename(&normal, url), "custom-vlc.exe");
+    }
+
+    #[test]
+    fn output_filenames_fit_name_max_with_utf8_extensions_and_duplicate_suffixes() {
+        let opaque = format!("{} (1) (1)", "A".repeat(312));
+        let first = bounded_output_filename(&normalized_output_filename(&opaque), None);
+        assert_eq!(first.len(), MAX_OUTPUT_FILENAME_BYTES);
+        assert!(first.is_char_boundary(first.len()));
+
+        let unicode = format!("{}.jpeg", "写真".repeat(100));
+        let duplicate = bounded_output_filename(&normalized_output_filename(&unicode), Some(42));
+        assert!(duplicate.len() <= MAX_OUTPUT_FILENAME_BYTES);
+        assert!(duplicate.ends_with(" (42).jpeg"));
+        assert!(duplicate.is_char_boundary(duplicate.len()));
+
+        assert_eq!(normalized_output_filename("../../"), "download");
+        assert_eq!(normalized_output_filename("folder\\photo.jpg"), "photo.jpg");
+
+        let google_token = "A".repeat(312);
+        let archive = output_filename_with_content_type(&google_token, Some("application/zip"));
+        assert!(archive.len() <= MAX_OUTPUT_FILENAME_BYTES);
+        assert!(archive.ends_with(".zip"));
+        assert!(format!("{archive}-Frag9999.part").len() <= FILESYSTEM_NAME_MAX_BYTES);
+
+        let root = std::env::temp_dir().join(format!(
+            "downman-long-output-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let allocated = unique_out(&root, &format!("{}.jpeg", "B".repeat(400)));
+        let path = root.join(&allocated);
+        std::fs::write(&path, b"ok").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ok");
+        unreserve(&path.display().to_string());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

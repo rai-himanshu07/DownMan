@@ -30,9 +30,11 @@ See [`0000-template.md`](0000-template.md). Status is one of:
 | 0013 | [Host-agnostic media intent resolver](0013-host-agnostic-media-resolver.md) | Accepted |
 | 0014 | [Versioned SQLite workflow state and immutable job policies](0014-sqlite-policy-state.md) | Accepted |
 | 0015 | [Backend-owned bounded media automation and scheduling](0015-backend-bounded-automation.md) | Accepted |
+| 0016 | [Ephemeral authenticated browser takeover](0016-ephemeral-authenticated-browser-takeover.md) | Accepted |
 
 ## Conventions referenced by ADRs
 
 - aria2 JSON‑RPC: `127.0.0.1:6810`, per‑launch secret token, `--rpc-listen-all=false`.
-- Extension bridge: `127.0.0.1:6802`, one-time capability pairing, authenticated `POST /add`.
+- Extension bridge: `127.0.0.1:6802`, one-time capability pairing, authenticated `POST /add`
+	and opt-in `POST /takeover`.
 - Download root: `~/Downloads/DownMan/`.

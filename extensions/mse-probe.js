@@ -16,6 +16,7 @@
   const recent = [];
   const objectUrls = new Map();
   const ownership = [];
+  let resourceCursor = 0;
   let sequence = 0;
 
   function sourceId(source) {
@@ -54,10 +55,25 @@
         || MEDIA_URL_RE.test(url));
   }
 
-  function record(url, contentType) {
+  function record(url, contentType, observedAt = performance.now()) {
     if (!mediaLike(url, contentType)) return;
-    recent.push({ url, contentType, at: performance.now() });
+    recent.push({ url, contentType, at: observedAt });
     if (recent.length > RECENT_LIMIT) recent.shift();
+  }
+
+  function refreshResourceTimings() {
+    try {
+      const entries = performance.getEntriesByType?.("resource") || [];
+      if (entries.length < resourceCursor) resourceCursor = 0;
+      for (let index = resourceCursor; index < entries.length; index += 1) {
+        const entry = entries[index];
+        const initiator = String(entry?.initiatorType || "").toLowerCase();
+        if (initiator && !["audio", "fetch", "other", "video", "xmlhttprequest"].includes(initiator)) continue;
+        const observedAt = Number(entry?.responseEnd) || performance.now();
+        record(String(entry?.name || ""), String(entry?.contentType || ""), observedAt);
+      }
+      resourceCursor = entries.length;
+    } catch (_) { /* Resource Timing is best-effort */ }
   }
 
   try {
@@ -83,6 +99,7 @@
         try {
           const originalAppend = buffer.appendBuffer;
           buffer.appendBuffer = function downmanAppendBuffer(data) {
+            refreshResourceTimings();
             const now = performance.now();
             const matches = recent
               .filter((entry) => now - entry.at <= CORRELATION_MS)
@@ -104,32 +121,4 @@
     } catch (_) { /* frozen MediaSource */ }
   }
 
-  if (typeof fetch === "function") {
-    try {
-      const originalFetch = fetch;
-      window.fetch = function downmanFetch(input, init) {
-        const requestUrl = typeof input === "string" ? input : input?.url || String(input || "");
-        const promise = originalFetch.call(this, input, init);
-        promise.then((response) => {
-          try { record(response.url || requestUrl, response.headers?.get("content-type") || ""); } catch (_) { /* opaque response */ }
-        }).catch(() => {});
-        return promise;
-      };
-    } catch (_) { /* frozen fetch */ }
-  }
-
-  try {
-    const originalOpen = XMLHttpRequest.prototype.open;
-    const originalSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.open = function downmanXhrOpen(method, url, ...rest) {
-      this.__downmanUrl = String(url || "");
-      return originalOpen.call(this, method, url, ...rest);
-    };
-    XMLHttpRequest.prototype.send = function downmanXhrSend(body) {
-      this.addEventListener("loadend", () => {
-        try { record(this.responseURL || this.__downmanUrl || "", this.getResponseHeader("content-type") || ""); } catch (_) { /* opaque response */ }
-      }, { once: true });
-      return originalSend.call(this, body);
-    };
-  } catch (_) { /* frozen XHR */ }
 })();

@@ -21,6 +21,7 @@ flowchart TB
     end
 
     ENGINE["aria2c (system dep)<br/>JSON-RPC :6810"]
+    AUTHHTTP["reqwest transfer<br/>ephemeral authenticated GET"]
     YTDLP["yt-dlp<br/>media extraction"]
     FFMPEG["ffmpeg<br/>merge · transcode · clips"]
     FS["~/Downloads/DownMan"]
@@ -30,10 +31,12 @@ flowchart TB
     BRIDGE --> CORE
     CORE <-->|"migrations + transactions"| DB
     CORE -->|"JSON-RPC + token"| ENGINE
+    CORE -->|"memory-only request context"| AUTHHTTP
     CORE -->|"spawn bounded jobs"| YTDLP
     CORE -->|"spawn"| FFMPEG
     YTDLP --> FFMPEG
     ENGINE --> FS
+    AUTHHTTP --> FS
     YTDLP --> FS
     FFMPEG --> FS
 ```
@@ -68,6 +71,39 @@ Ordinary browser-download interception is transaction-based: only newly-created 
 are eligible; state persists across MV3 worker suspension; completed/history replay events are
 ignored. The browser download is paused before handoff, canceled after DownMan accepts it, and
 resumed if the bridge rejects the request.
+
+Authenticated interception is capability-based rather than host-based. The extension passively
+correlates request and response headers by request ID. When the user has opted in, a credentialed
+GET can use `POST /takeover`: the paired bridge receives a bounded one-shot header set,
+and reqwest replays the final URL with redirects disabled and identity encoding. The native response
+itself becomes the transfer; MIME, reported size and ETag when available, output allocation, and
+initial payload signature validate before the bridge returns `accepted`. Byte ranges are used for
+interruption recovery when available but are not required. Only then does the
+extension cancel the browser copy. Opaque claim IDs and `/takeover/status` resolve bridge timeouts
+and MV3 worker restarts without putting credentials in browser session storage.
+
+When browser confirmations are enabled, `accepted` means the validated response and its first bytes
+are staged in native memory, not that a visible task has started. DownMan opens the existing
+confirmation sheet with a forced prompt even when that category has a remembered auto-save rule.
+Download allocates the selected output and starts the response; Download later creates it paused;
+Cancel drops the response and ephemeral headers without creating a task or file.
+
+Request correlation is scoped to `(request ID, exact redirect-hop URL)`, and a distinct final URL
+never falls back to credentials from the origin hop. The extension pauses the provisional browser
+item before waiting up to 500 ms for late response evidence. A bounded in-memory diagnostic ring
+records only stage codes, booleans, outcomes, and sanitized reasons; URLs and request headers are
+not accepted by that trace.
+
+At service-worker startup, request events can arrive before the asynchronous rules fetch returns,
+and a failed warm-up can leave policy unknown until the next interception refresh. While policy is
+unknown, bounded replay headers may be retained in memory. An explicitly disabled or repeatedly
+unavailable result immediately purges all captured values; a confirmed opt-in keeps only the
+bounded contexts needed for negotiation.
+
+POST, disabled, mismatched, and otherwise unreplayable requests remain browser-owned.
+The extension imports their completed local file through the same constrained browser-local path.
+Cookie and Authorization values remain only in extension/native memory for the transfer lifetime;
+they never enter aria2 sessions, SQLite/history, logs, or process arguments.
 
 Browser-local `blob:` downloads cannot be fetched by aria2. For those, the extension lets Chrome
 finish, then asks the local bridge to adopt the completed path. Rust accepts only canonical regular
@@ -105,7 +141,8 @@ conflicts, optional size/ETA estimates, then commit only the selected accepted r
 Rust evaluates global, queue, and per-job windows even when the WebView is hidden or unavailable.
 Precedence is per-job → queue → global. DownMan records which jobs the scheduler paused and resumes
 only those jobs when a window reopens, preserving pauses made by the user. Site jobs are controlled
-through their process groups; aria2 jobs use JSON-RPC.
+through their process groups, authenticated HTTP jobs use memory-only cancellation/pause controls,
+and aria2 jobs use JSON-RPC.
 
 The subscription poller also runs in the backend. A persisted `running` claim prevents overlapping
 polls, and startup clears stale claims left by an interrupted process.
@@ -124,6 +161,8 @@ override; transient passwords stay in process memory only.
 
 See [ADR-0014](adr/0014-sqlite-policy-state.md) for the persistence and snapshot boundary, and
 [ADR-0015](adr/0015-backend-bounded-automation.md) for worker bounds and schedule ownership.
+[ADR-0016](adr/0016-ephemeral-authenticated-browser-takeover.md) defines the authenticated request
+replay and browser-fallback boundary.
 
 ### Completion & organization
 When a task reaches `complete`, the store calls `organize(gid)` once. Rust reads the file path via
@@ -182,6 +221,12 @@ uniquely bound post with no visibly competing media; an extractor failure cannot
 another feed manifest. Raw signed media URLs are retained for downloading; separately canonicalized
 keys are used only to deduplicate those observations. Some sites also offer an explicit quality segment on the same control. See
 [ADR‑0005](adr/0005-smart-media-capture.md) and [ADR‑0010](adr/0010-multi-engine-media-capture.md).
+
+Media discovery walks the composed tree rather than only the light DOM. Open shadow roots are
+bounded and observed independently for non-composed playback/metadata events; hover and context
+menu hit testing descend through shadow overlays, while ancestry and owner-media counts cross back
+through each shadow host. Closed shadow roots remain inaccessible unless their host exposes an HTTP
+source or the page provides another independently bindable player signal.
 
 ## Rust core surface (`src-tauri/src`)
 

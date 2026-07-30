@@ -17,7 +17,7 @@
   const JUNK_NAME_RE = /\/(?:failure|success|open|close|no_input|notification|click|ding|dong|pop|beep|silence|blank|error|alert|chime|tone|tick|swoosh|whoosh)\.(?:mp3|m4a|wav|ogg|aac|opus)(?:\?|$)/i;
   const JUNK_URL_RE = /(?:^|[./_-])(?:ads?|tracking|analytics|pixel)(?:[./?&=_-]|$)/i;
   const CONTENT_ROUTE_MARKERS = new Set([
-    "article", "articles", "clip", "clips", "p", "post", "posts", "reel", "reels",
+    "article", "articles", "clip", "clips", "comments", "p", "post", "posts", "reel", "reels",
     "short", "shorts", "status", "statuses", "video", "videos",
   ]);
   const QUERY_ID_KEYS = ["v", "video_id", "story_fbid", "fbid", "post_id", "clip_id"];

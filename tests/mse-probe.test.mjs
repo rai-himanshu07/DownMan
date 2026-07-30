@@ -8,6 +8,7 @@ const probeSource = await readFile(new URL("../extensions/mse-probe.js", import.
 function probeHarness() {
   const messageListeners = [];
   const signals = [];
+  const resources = [];
   let clock = 100;
   let objectSequence = 0;
 
@@ -27,6 +28,8 @@ function probeHarness() {
     getResponseHeader() { return ""; }
     send() {}
   }
+  const originalXhrOpen = FakeXhr.prototype.open;
+  const originalXhrSend = FakeXhr.prototype.send;
 
   const window = {
     addEventListener(type, listener) {
@@ -46,6 +49,7 @@ function probeHarness() {
   const originalFetch = async (input) => {
     const url = String(input);
     const contentType = url.endsWith(".json") ? "application/json" : "application/vnd.apple.mpegurl";
+    resources.push({ name: url, initiatorType: "fetch", contentType, responseEnd: clock });
     return { url, headers: { get: () => contentType } };
   };
   Object.assign(window, {
@@ -63,13 +67,19 @@ function probeHarness() {
     WeakMap,
     XMLHttpRequest: FakeXhr,
     fetch: originalFetch,
-    performance: { now: () => clock },
+    performance: {
+      now: () => clock,
+      getEntriesByType: (type) => type === "resource" ? resources : [],
+    },
     structuredClone,
     window,
   });
   vm.runInContext(probeSource, context, { filename: "mse-probe.js" });
   return {
     context,
+    originalFetch,
+    originalXhrOpen,
+    originalXhrSend,
     signals,
     setClock(value) { clock = value; },
   };
@@ -77,7 +87,10 @@ function probeHarness() {
 
 test("MSE probe replays early object ownership and ignores non-media traffic", async () => {
   const harness = probeHarness();
-  const { context, signals } = harness;
+  const { context, originalFetch, originalXhrOpen, originalXhrSend, signals } = harness;
+  assert.equal(context.window.fetch, originalFetch, "the probe must not wrap page fetch");
+  assert.equal(context.XMLHttpRequest.prototype.open, originalXhrOpen, "the probe must not wrap XHR open");
+  assert.equal(context.XMLHttpRequest.prototype.send, originalXhrSend, "the probe must not wrap XHR send");
   const source = new context.MediaSource();
   const objectUrl = context.URL.createObjectURL(source);
   await context.window.fetch("https://cdn.test/master.m3u8");

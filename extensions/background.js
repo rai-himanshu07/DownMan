@@ -25,6 +25,10 @@ const DOWNLOAD_STATE_KEY = "dmBrowserDownloadStateV2";
 const MAX_TAB_CANDIDATES = 200;
 const MEDIA_ASSOCIATION_MS = 15000;
 const ACTIVE_MEDIA_MS = 45000;
+const REQUEST_CONTEXT_TTL_MS = 2 * 60 * 1000;
+const MAX_REQUEST_CONTEXTS = 300;
+const MAX_REPLAY_HEADERS = 64;
+const MAX_REPLAY_HEADER_BYTES = 64 * 1024;
 // Adaptive manifests are always interesting.
 const STREAM_RE = /\.(m3u8|mpd)(\?|$)/i;
 // Progressive media files (kept only if large enough — see MIN_FILE).
@@ -46,6 +50,8 @@ const JUNK_NAME_RE = /\/(failure|success|open|close|no_input|notification|click|
 const MIN_TAKEOVER = 8 * 1024 * 1024; // hand large files to DownMan
 const mediaByTab = new Map(); // tabId -> Map(canonicalKey -> Candidate)
 const activeMediaByFrame = new Map(); // "tabId:frameId" -> Map(mediaId -> observedAt)
+const browserRequestContexts = new Map(); // requestId + URL -> one redirect-hop context
+const browserRequestByUrl = new Map(); // normalized exact URL -> latest context key
 const resetDuringRestore = new Set();
 let restoringLedger = true;
 let persistTimer = null;
@@ -197,8 +203,144 @@ function recordCandidate(details, kind, contentType, size, partial) {
 }
 
 function header(headers, name) {
-  const h = headers && headers.find((x) => x.name.toLowerCase() === name);
+  const h = headers && headers.find((x) => String(x.name || "").toLowerCase() === name);
   return h ? h.value || "" : "";
+}
+
+const NON_REPLAYABLE_HEADERS = new Set([
+  "accept-encoding", "connection", "content-length", "host", "proxy-authorization",
+  "proxy-connection", "range", "te", "trailer", "transfer-encoding", "upgrade",
+]);
+
+function boundedReplayHeaders(headers) {
+  const replay = [];
+  let bytes = 0;
+  const entries = [...(Array.isArray(headers) ? headers : [])].sort((left, right) => {
+    const priority = (entry) => ["cookie", "authorization"].includes(String(entry?.name || "").toLowerCase()) ? 0 : 1;
+    return priority(left) - priority(right);
+  });
+  for (const entry of entries) {
+    const name = String(entry?.name || "").trim().toLowerCase();
+    const value = typeof entry?.value === "string" ? entry.value : "";
+    if (!name || !value || NON_REPLAYABLE_HEADERS.has(name) || name.startsWith("proxy-")) continue;
+    const nextBytes = utf8Length(name) + utf8Length(value);
+    if (replay.length >= MAX_REPLAY_HEADERS) break;
+    if (nextBytes > 32 * 1024 || bytes + nextBytes > MAX_REPLAY_HEADER_BYTES) continue;
+    replay.push({ name, value });
+    bytes += nextBytes;
+  }
+  return replay;
+}
+
+function purgeReplayHeaders() {
+  for (const context of browserRequestContexts.values()) context.requestHeaders = [];
+}
+
+function pruneRequestContexts(now = Date.now()) {
+  for (const [contextKey, context] of browserRequestContexts) {
+    if (now - context.observedAt <= REQUEST_CONTEXT_TTL_MS) continue;
+    browserRequestContexts.delete(contextKey);
+    for (const url of context.urls || []) {
+      if (browserRequestByUrl.get(url) === contextKey) browserRequestByUrl.delete(url);
+    }
+  }
+  while (browserRequestContexts.size > MAX_REQUEST_CONTEXTS) {
+    const contextKey = browserRequestContexts.keys().next().value;
+    const context = browserRequestContexts.get(contextKey);
+    browserRequestContexts.delete(contextKey);
+    for (const url of context?.urls || []) {
+      if (browserRequestByUrl.get(url) === contextKey) browserRequestByUrl.delete(url);
+    }
+  }
+}
+
+function requestUrlKey(value) {
+  try {
+    const url = new URL(String(value || ""));
+    url.hash = "";
+    return url.href;
+  } catch (_) {
+    return String(value || "").split("#", 1)[0];
+  }
+}
+
+function requestContextKey(requestId, url) {
+  return `${String(requestId)}\n${requestUrlKey(url)}`;
+}
+
+function indexRequestUrl(context, url) {
+  if (!url) return;
+  const key = requestUrlKey(url);
+  context.urls = [...new Set([...(context.urls || []), key])].slice(-8);
+  browserRequestByUrl.set(key, context.contextKey);
+}
+
+function recordBrowserRequest(details) {
+  const requestHeaders = Array.isArray(details.requestHeaders) ? details.requestHeaders : [];
+  const hasCredentials = requestHeaders.some((entry) => {
+    const name = String(entry?.name || "").toLowerCase();
+    return name === "cookie" || name === "authorization";
+  });
+  const method = String(details.method || "GET").toUpperCase();
+  if (!hasCredentials && method === "GET") return;
+  const observedAt = Date.now();
+  const contextKey = requestContextKey(details.requestId, details.url);
+  const previous = browserRequestContexts.get(contextKey);
+  const context = {
+    ...(previous || {}),
+    requestId: String(details.requestId),
+    contextKey,
+    method,
+    url: details.url,
+    hasCredentials,
+    // A failed warm-up leaves policy unknown, not disabled. Hold bounded values
+    // only in memory until the next rules fetch; rules() purges them immediately
+    // when the backend explicitly disables takeover or remains unavailable.
+    requestHeaders: _rules?.authenticatedTakeover !== false ? boundedReplayHeaders(requestHeaders) : [],
+    observedAt,
+  };
+  indexRequestUrl(context, details.url);
+  browserRequestContexts.set(contextKey, context);
+  pruneRequestContexts(observedAt);
+}
+
+function recordBrowserResponse(details) {
+  const context = browserRequestContexts.get(requestContextKey(details.requestId, details.url));
+  if (!context) return;
+  context.url = details.url;
+  context.response = {
+    statusCode: Number(details.statusCode || 0),
+    contentType: header(details.responseHeaders, "content-type"),
+    contentLength: Number.parseInt(header(details.responseHeaders, "content-length") || "0", 10) || 0,
+    contentDisposition: header(details.responseHeaders, "content-disposition"),
+    contentEncoding: header(details.responseHeaders, "content-encoding"),
+    acceptRanges: header(details.responseHeaders, "accept-ranges"),
+    etag: header(details.responseHeaders, "etag"),
+  };
+  context.observedAt = Date.now();
+  indexRequestUrl(context, details.url);
+}
+
+function browserRequestContext(item) {
+  pruneRequestContexts();
+  const urls = item?.finalUrl ? [item.finalUrl] : [item?.url].filter(Boolean);
+  for (const url of urls) {
+    const contextKey = browserRequestByUrl.get(requestUrlKey(url));
+    const context = contextKey && browserRequestContexts.get(contextKey);
+    if (context) return context;
+  }
+  return null;
+}
+
+async function waitForBrowserRequestContext(item, rulesValue, timeoutMs = 500) {
+  let context = browserRequestContext(item);
+  if (rulesValue?.authenticatedTakeover !== true) return context;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && (!context || !context.response?.statusCode)) {
+    await delay(25);
+    context = browserRequestContext(item);
+  }
+  return context;
 }
 
 async function endpoint() {
@@ -214,6 +356,7 @@ async function bridgeHeaders(headers = {}) {
 // Backend aria2 RPC calls are bounded at 10s; keep a buffer so the browser never
 // resumes at the exact instant DownMan may have accepted the same download.
 const BRIDGE_REQUEST_TIMEOUT_MS = 15000;
+const TAKEOVER_REQUEST_TIMEOUT_MS = 25000;
 const RULES_REQUEST_TIMEOUT_MS = 2500;
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = BRIDGE_REQUEST_TIMEOUT_MS) {
@@ -230,18 +373,36 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = BRIDGE_REQUEST_TI
   }
 }
 
-async function post(payload) {
+async function postBridge(path, payload, timeoutMs = BRIDGE_REQUEST_TIMEOUT_MS) {
   const base = await endpoint();
-  const r = await fetchWithTimeout(`${base}/add`, {
+  const r = await fetchWithTimeout(`${base}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
-  });
+  }, timeoutMs);
   let data = null;
   try { data = await r.json(); } catch (_) { /* older bridge responses may be empty */ }
   if (!r.ok) throw new Error((data && data.error) || "DownMan offline");
   if (data && data.ok === false) throw new Error(data.error || "DownMan rejected the media source");
   return data || { ok: true };
+}
+
+function post(payload) {
+  return postBridge("/add", payload);
+}
+
+function reportTakeoverStage(downloadId, stage, details = {}) {
+  const payload = {
+    downloadId: Number(downloadId),
+    stage: String(stage || "unknown").slice(0, 48),
+    method: String(details.method || "").slice(0, 12),
+    hasContext: details.hasContext === true,
+    hasCredentials: details.hasCredentials === true,
+    hasResponse: details.hasResponse === true,
+    outcome: String(details.outcome || "").slice(0, 24),
+    reason: String(details.reason || "").slice(0, 240),
+  };
+  void postBridge("/takeover/event", payload, RULES_REQUEST_TIMEOUT_MS).catch(() => {});
 }
 
 // Which browser yt-dlp should read cookies from. Default to the browser this
@@ -276,7 +437,8 @@ async function cookiesPref() {
 const RULES_TTL_MS = 15000;
 let _rules = null;
 let _rulesAt = 0;
-async function rules() {
+async function rules(restoreDownloadUi = true) {
+  if (restoreDownloadUi) void applyDownloadUi(false);
   const now = Date.now();
   if (_rules && now - _rulesAt < RULES_TTL_MS) return _rules;
   try {
@@ -291,13 +453,14 @@ async function rules() {
     _rules = null;
     _rulesAt = 0;
   }
+  if (_rules?.authenticatedTakeover !== true) purgeReplayHeaders();
   const effective = _rules || { enabled: false, autoExts: DEFAULT_AUTO_EXTS, blockSites: [], blockAddresses: [] };
-  // Keep the browser's own download UI visible. Files DownMan does not take over
-  // (unconfigured extensions, small files) must stay visible so the browser hands
-  // them to the user — hiding the UI made those downloads look like they vanished.
-  applyDownloadUi(false);
   return effective;
 }
+
+// Warm the policy before the first request-header event. If startup races a
+// download, the extension safely falls back to browser ownership for that item.
+setTimeout(() => void rules(false).catch(() => {}), 0);
 
 if (chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -669,6 +832,12 @@ async function persistBrowserDownloadState() {
   } catch (_) { /* session persistence is best-effort */ }
 }
 
+async function flushBrowserDownloadState() {
+  if (browserStateTimer) clearTimeout(browserStateTimer);
+  browserStateTimer = null;
+  await persistBrowserDownloadState();
+}
+
 function queueBrowserStatePersist() {
   if (browserStateTimer || !sessionStorage()) return;
   browserStateTimer = setTimeout(persistBrowserDownloadState, 100);
@@ -707,6 +876,152 @@ function observeBrowserDownload(item) {
   return true;
 }
 
+function utf8Length(value) {
+  let bytes = 0;
+  for (const character of String(value || "")) {
+    const codePoint = character.codePointAt(0);
+    bytes += codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+  }
+  return bytes;
+}
+
+function configuredBrowserDownload(item, rulesValue) {
+  const mimeExtensions = {
+    "application/pdf": "PDF",
+    "application/zip": "ZIP",
+    "application/x-7z-compressed": "7Z",
+    "application/x-rar-compressed": "RAR",
+    "image/gif": "GIF",
+    "image/jpeg": "JPG",
+    "image/png": "PNG",
+    "image/webp": "WEBP",
+  };
+  const mime = String(item?.mime || "").split(";", 1)[0].toLowerCase();
+  const ext = extOf(item?.filename || item?.finalUrl || item?.url || "") || mimeExtensions[mime] || "";
+  const typeListed = (rulesValue?.autoExts || []).some((entry) => String(entry).replace(/^\./, "").toUpperCase() === ext);
+  const size = Math.max(item?.fileSize || 0, item?.totalBytes || 0);
+  return typeListed || size >= MIN_TAKEOVER;
+}
+
+function hasReplayCredentials(context) {
+  return (context?.requestHeaders || []).some((entry) => entry.name === "cookie" || entry.name === "authorization");
+}
+
+function canNegotiateTakeover(context, rulesValue = _rules) {
+  return !!context
+    && context.hasCredentials === true
+    && context.method === "GET"
+    && rulesValue?.authenticatedTakeover === true
+    && hasReplayCredentials(context);
+}
+
+function requiresBrowserFallback(context, rulesValue = _rules) {
+  if (!context) return false;
+  if (context.method !== "GET") return true;
+  return context.hasCredentials === true && !canNegotiateTakeover(context, rulesValue);
+}
+
+function browserResponseEvidence(item, context) {
+  const response = context?.response || {};
+  const size = Math.max(item?.totalBytes || 0, item?.fileSize || 0);
+  return {
+    statusCode: response.statusCode || 200,
+    contentType: response.contentType || item?.mime || "",
+    contentLength: response.contentLength || size,
+    contentDisposition: response.contentDisposition || "",
+    contentEncoding: response.contentEncoding || "",
+    acceptRanges: response.acceptRanges || "",
+    etag: response.etag || "",
+  };
+}
+
+function browserFallbackReason(context, rulesValue) {
+  if (!context) return "The browser request context was unavailable.";
+  if (context.method !== "GET") return `The download uses ${context.method}, which cannot be replayed safely.`;
+  if (rulesValue?.authenticatedTakeover !== true) return "Authenticated takeover is disabled.";
+  if (!hasReplayCredentials(context)) return "The browser did not expose transferable authentication.";
+  return "The browser request could not be verified for native takeover.";
+}
+
+function forgetBrowserRequestContext(context) {
+  if (!context) return;
+  browserRequestContexts.delete(context.contextKey);
+  for (const url of context.urls || []) {
+    if (browserRequestByUrl.get(url) === context.contextKey) browserRequestByUrl.delete(url);
+  }
+}
+
+function takeoverClaimId(item, context) {
+  const requestId = String(context?.requestId || "request").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 48);
+  return `browser-${item.id}-${requestId}-${Date.now()}`;
+}
+
+function delay(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function resolveTakeoverClaim(claimId) {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    try {
+      const status = await postBridge("/takeover/status", { claimId }, RULES_REQUEST_TIMEOUT_MS);
+      if (status.outcome !== "pending") return status;
+    } catch (_) {
+      return { ok: true, outcome: "missing", reason: "claim status unavailable" };
+    }
+    await delay(250);
+  }
+  try {
+    return await postBridge("/takeover/cancel", { claimId }, RULES_REQUEST_TIMEOUT_MS);
+  } catch (_) {
+    return { ok: true, outcome: "missing", reason: "claim cancellation unavailable" };
+  }
+}
+
+async function negotiateTakeover(item, context, claimId) {
+  const filename = String(item.filename || "").split(/[\\/]/).pop() || "";
+  try {
+    return await postBridge("/takeover", {
+      claimId,
+      url: context.url || item.finalUrl || item.url || "",
+      filename,
+      contentType: item.mime || "",
+      request: {
+        method: context.method,
+        url: context.url,
+        headers: context.requestHeaders,
+      },
+      response: browserResponseEvidence(item, context),
+    }, TAKEOVER_REQUEST_TIMEOUT_MS);
+  } catch (_) {
+    return resolveTakeoverClaim(claimId);
+  }
+}
+
+async function applyTakeoverFallback(item, observed, pausedByUs, reason = "Native verification did not accept the response.") {
+  capturedBrowserDownloads.delete(item.id);
+  if (observed) {
+    observed.browserOwned = true;
+    delete observed.takeoverClaimId;
+    delete observed.takeoverStartedAt;
+  }
+  queueBrowserStatePersist();
+  if (pausedByUs && chrome.downloads?.resume) {
+    try { await downloadsCall("resume", item.id); } catch (_) { /* browser already continued */ }
+  }
+  notifyFailure("DownMan left this download in Chrome", reason);
+  return false;
+}
+
+function markBrowserOwned(item) {
+  if (!observeBrowserDownload(item)) return false;
+  const observed = observedBrowserDownloads.get(item.id);
+  if (observed && !observed.browserOwned) {
+    observed.browserOwned = true;
+    queueBrowserStatePersist();
+  }
+  return true;
+}
+
 async function maybeCaptureBrowserDownload(item, filenameHeld = false) {
   await browserDownloadStateReady;
   if (!isNewBrowserDownload(item) || !observedBrowserDownloads.has(item.id) || capturedBrowserDownloads.has(item.id)) return false;
@@ -716,32 +1031,76 @@ async function maybeCaptureBrowserDownload(item, filenameHeld = false) {
     if (rs.enabled === false) return false;
     const url = item.finalUrl || item.url || "";
     if (!/^https?:/i.test(url) || siteBlocked(rs, url, item.referrer) || matchGlob(rs.blockAddresses, url)) return false;
-    const ext = extOf(item.filename || url);
-    const typeListed = (rs.autoExts || []).some((entry) => String(entry).replace(/^\./, "").toUpperCase() === ext);
-    const size = Math.max(item.fileSize || 0, item.totalBytes || 0);
-    if (!typeListed && size < MIN_TAKEOVER) return false;
+    if (!configuredBrowserDownload(item, rs)) return false;
+    const observed = observedBrowserDownloads.get(item.id);
+    if (observed?.browserOwned) return false;
     if (!chrome.downloads?.pause) return false;
     let pausedByUs = false;
     try {
       await downloadsCall("pause", item.id);
       pausedByUs = true;
+      reportTakeoverStage(item.id, "paused");
     } catch (_) {
       if (!filenameHeld && !heldBrowserDownloads.has(item.id)) return false;
+    }
+    const requestContext = await waitForBrowserRequestContext(item, rs);
+    reportTakeoverStage(item.id, "context", {
+      method: requestContext?.method,
+      hasContext: !!requestContext,
+      hasCredentials: requestContext?.hasCredentials === true,
+      hasResponse: !!requestContext?.response?.statusCode,
+    });
+    if (observed?.browserOwned) {
+      if (pausedByUs && chrome.downloads?.resume) {
+        try { await downloadsCall("resume", item.id); } catch (_) { /* browser already continued */ }
+      }
+      forgetBrowserRequestContext(requestContext);
+      return false;
+    }
+    if (requiresBrowserFallback(requestContext, rs)) {
+      const reason = browserFallbackReason(requestContext, rs);
+      reportTakeoverStage(item.id, "browser-fallback", { method: requestContext?.method, reason });
+      forgetBrowserRequestContext(requestContext);
+      return applyTakeoverFallback(item, observed, pausedByUs, reason);
     }
     capturedBrowserDownloads.add(item.id);
     queueBrowserStatePersist();
     try {
       const filename = String(item.filename || "").split(/[\\/]/).pop() || "";
-      await post({
-        kind: "browser",
-        uris: [url],
-        options: {
-          ...(item.referrer ? { referer: item.referrer } : {}),
-          ...(filename ? { filename } : {}),
-        },
+      const takeover = canNegotiateTakeover(requestContext, rs);
+      reportTakeoverStage(item.id, takeover ? "native-negotiation" : "direct-handoff", {
+        method: requestContext?.method,
+        hasContext: !!requestContext,
+        hasCredentials: requestContext?.hasCredentials === true,
+        hasResponse: !!requestContext?.response?.statusCode,
       });
+      const claimId = takeover ? takeoverClaimId(item, requestContext) : "";
+      if (takeover && observed) {
+        observed.takeoverClaimId = claimId;
+        observed.takeoverStartedAt = Date.now();
+        await flushBrowserDownloadState();
+      }
+      const result = takeover
+        ? await negotiateTakeover(item, requestContext, claimId)
+        : await post({
+          kind: "browser",
+          uris: [url],
+          options: {
+            ...(item.referrer ? { referer: item.referrer } : {}),
+            ...(filename ? { filename } : {}),
+            ...(item.mime ? { contentType: item.mime } : {}),
+          },
+        });
+      forgetBrowserRequestContext(requestContext);
+      if (takeover && result.outcome !== "accepted") {
+        reportTakeoverStage(item.id, "native-result", { outcome: result.outcome, reason: result.reason });
+        return applyTakeoverFallback(item, observed, pausedByUs, result.reason || "Native verification did not accept the response.");
+      }
+      if (takeover) reportTakeoverStage(item.id, "native-result", { outcome: "accepted" });
+      let browserCancelled = false;
       try {
         await downloadsCall("cancel", item.id);
+        browserCancelled = true;
         // Remove the cancelled stub so it doesn't linger in the browser's download
         // list now that DownMan owns the file and the browser UI is visible again.
         if (chrome.downloads?.erase) {
@@ -752,10 +1111,16 @@ async function maybeCaptureBrowserDownload(item, filenameHeld = false) {
       }
       observedBrowserDownloads.delete(item.id);
       queueBrowserStatePersist();
-      return true;
+      return browserCancelled;
     } catch (error) {
+      forgetBrowserRequestContext(requestContext);
       capturedBrowserDownloads.delete(item.id);
-      observedBrowserDownloads.delete(item.id);
+      if (requestContext) {
+        const fallback = observedBrowserDownloads.get(item.id);
+        if (fallback) fallback.browserOwned = true;
+      } else {
+        observedBrowserDownloads.delete(item.id);
+      }
       queueBrowserStatePersist();
       if (pausedByUs && chrome.downloads?.resume) {
         try { await downloadsCall("resume", item.id); } catch (_) { /* browser owns the fallback */ }
@@ -770,14 +1135,17 @@ async function maybeCaptureBrowserDownload(item, filenameHeld = false) {
 
 async function maybeAdoptCompletedDownload(item) {
   await browserDownloadStateReady;
-  if (!item || item.id == null || capturedBrowserDownloads.has(item.id) || !observedBrowserDownloads.has(item.id)) return false;
-  if (item.state !== "complete" || !item.filename || !String(item.url || "").startsWith("blob:")) return false;
+  const observed = observedBrowserDownloads.get(item?.id);
+  if (!item || item.id == null || capturedBrowserDownloads.has(item.id) || !observed) return false;
+  const browserOwned = observed.browserOwned === true;
+  const blobDownload = String(item.url || "").startsWith("blob:");
+  if (item.state !== "complete" || !item.filename || (!blobDownload && !browserOwned)) return false;
   const rs = await rules();
   if (rs.enabled === false) return false;
   const ext = extOf(item.filename || "");
   const typeListed = (rs.autoExts || []).some((entry) => String(entry).replace(/^\./, "").toUpperCase() === ext);
   const size = Math.max(item.fileSize || 0, item.totalBytes || 0);
-  if (!typeListed && size < MIN_TAKEOVER) return false;
+  if (!browserOwned && !typeListed && size < MIN_TAKEOVER) return false;
   capturedBrowserDownloads.add(item.id);
   queueBrowserStatePersist();
   try {
@@ -802,13 +1170,54 @@ async function maybeAdoptCompletedDownload(item) {
   }
 }
 
+async function reconcilePersistedTakeovers() {
+  await browserDownloadStateReady;
+  for (const [id, observed] of [...observedBrowserDownloads]) {
+    const claimId = observed.takeoverClaimId;
+    if (!claimId) continue;
+    const status = await resolveTakeoverClaim(claimId);
+    let item = null;
+    if (chrome.downloads?.search) {
+      try { item = (await downloadsCall("search", { id }))[0] || null; } catch (_) { /* gone */ }
+    }
+    if (status.outcome === "accepted") {
+      if (item) {
+        try { await downloadsCall("cancel", id); } catch (_) { /* already cancelled */ }
+        if (chrome.downloads?.erase) {
+          try { await downloadsCall("erase", { id }); } catch (_) { /* cleanup only */ }
+        }
+      }
+      capturedBrowserDownloads.add(id);
+      observedBrowserDownloads.delete(id);
+      queueBrowserStatePersist();
+      continue;
+    }
+    capturedBrowserDownloads.delete(id);
+    observed.browserOwned = true;
+    delete observed.takeoverClaimId;
+    delete observed.takeoverStartedAt;
+    queueBrowserStatePersist();
+    if (!item) continue;
+    if (item.state === "complete") {
+      await maybeAdoptCompletedDownload(item);
+    } else if (chrome.downloads?.resume) {
+      try { await downloadsCall("resume", id); } catch (_) { /* browser already continued */ }
+    }
+  }
+}
+
 if (chrome.downloads?.onDeterminingFilename) {
   chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
     heldBrowserDownloads.add(item.id);
     void browserDownloadStateReady.then(() => {
       if (!observeBrowserDownload(item)) return false;
       return maybeCaptureBrowserDownload(item, true);
-    }).finally(() => {
+    }).then((captured) => {
+      heldBrowserDownloads.delete(item.id);
+      // A successful handoff already cancelled and erased this browser row.
+      // Calling suggest() afterward makes Chromium report Invalid downloadId.
+      if (!captured) suggest();
+    }, () => {
       heldBrowserDownloads.delete(item.id);
       suggest();
     });
@@ -847,6 +1256,8 @@ if (chrome.downloads?.onChanged && chrome.downloads?.search) {
   });
 }
 
+setTimeout(() => void reconcilePersistedTakeovers().catch(() => {}), 0);
+
 // --- Reset a tab's detections on full navigation ---
 chrome.webRequest.onBeforeRequest.addListener(
   (d) => {
@@ -862,9 +1273,20 @@ chrome.webRequest.onBeforeRequest.addListener(
   { urls: ["<all_urls>"], types: ["main_frame"] }
 );
 
-// --- Sniff real media streams (filters out UI sounds and tiny blips) ---
+// --- Capture replay evidence, then sniff real media streams. ---
+if (chrome.webRequest?.onSendHeaders) {
+  const listener = (details) => recordBrowserRequest(details);
+  const filter = { urls: ["<all_urls>"] };
+  try {
+    chrome.webRequest.onSendHeaders.addListener(listener, filter, ["requestHeaders", "extraHeaders"]);
+  } catch (_) {
+    chrome.webRequest.onSendHeaders.addListener(listener, filter, ["requestHeaders"]);
+  }
+}
+
 chrome.webRequest.onHeadersReceived.addListener(
   (d) => {
+    recordBrowserResponse(d);
     if (d.tabId < 0) return;
     if (JUNK_NAME_RE.test(d.url)) return;
 

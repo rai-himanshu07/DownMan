@@ -68,10 +68,12 @@ export interface PendingItem {
   status: string;
   kind?: string;
   quality?: string;
+  forcePrompt?: boolean;
 }
 
 export interface Rules {
   enabled: boolean;
+  authenticatedTakeover: boolean;
   autoExts: string[];
   blockSites: string[];
   blockAddresses: string[];
