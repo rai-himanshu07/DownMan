@@ -8,6 +8,7 @@ mod scheduler;
 mod search;
 mod state_db;
 mod subscriptions;
+mod url_utils;
 
 use aria2::{Aria2, Snapshot};
 use once_cell::sync::{Lazy, OnceCell};
@@ -26,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Manager;
 use tokio::io::AsyncWriteExt;
+use url_utils::{cd_filename, ext_for_ctype, filename_with_ext, percent_decode, url_filename};
 
 static ARIA2: OnceCell<Aria2> = OnceCell::new();
 static SITE_JOBS: OnceCell<Mutex<Vec<Value>>> = OnceCell::new();
@@ -2446,68 +2448,6 @@ fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
-fn hex(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
-        {
-            out.push(h * 16 + l);
-            i += 3;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Derive a file name from a URL's last path segment.
-fn url_filename(url: &str) -> String {
-    let no_q = url.split(['?', '#']).next().unwrap_or(url);
-    let last = no_q.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    let decoded = percent_decode(last);
-    if decoded.trim().is_empty() {
-        "download".into()
-    } else {
-        decoded
-    }
-}
-
-/// Pull a filename out of a Content-Disposition header value.
-fn cd_filename(cd: &str) -> Option<String> {
-    // filename*=UTF-8''name  (RFC 5987) takes precedence over filename="name".
-    if let Some(p) = cd.find("filename*=") {
-        let v = &cd[p + 10..];
-        let v = v.split(';').next().unwrap_or(v).trim();
-        let v = v.splitn(2, "''").last().unwrap_or(v);
-        let decoded = percent_decode(v.trim_matches('"'));
-        if !decoded.trim().is_empty() {
-            return Some(decoded);
-        }
-    }
-    if let Some(p) = cd.find("filename=") {
-        let v = &cd[p + 9..];
-        let v = v.split(';').next().unwrap_or(v).trim().trim_matches('"');
-        if !v.trim().is_empty() {
-            return Some(percent_decode(v));
-        }
-    }
-    None
-}
-
 /// HEAD the URL to learn the real filename and size for the confirmation dialog.
 async fn probe_url(url: String, referer: Option<String>) -> (Option<String>, u64) {
     let client = match reqwest::Client::builder()
@@ -2743,51 +2683,6 @@ fn is_known_ytdlp_host(url: &str) -> bool {
     SITES
         .iter()
         .any(|s| host == *s || host.ends_with(&format!(".{s}")))
-}
-
-/// Map a media content-type to a file extension (to name an extensionless file).
-fn ext_for_ctype(ct: &str) -> Option<&'static str> {
-    Some(match ct.split(';').next().unwrap_or("").trim() {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/avif" => "avif",
-        "image/bmp" => "bmp",
-        "image/svg+xml" => "svg",
-        "image/tiff" => "tiff",
-        "video/mp4" => "mp4",
-        "video/webm" => "webm",
-        "video/x-matroska" => "mkv",
-        "video/quicktime" => "mov",
-        "video/mpeg" => "mpeg",
-        "video/x-msvideo" => "avi",
-        "video/x-flv" => "flv",
-        "video/3gpp" => "3gp",
-        "audio/mpeg" => "mp3",
-        "audio/mp4" => "m4a",
-        "audio/aac" => "aac",
-        "audio/ogg" => "ogg",
-        "audio/wav" | "audio/x-wav" => "wav",
-        "audio/flac" | "audio/x-flac" => "flac",
-        "audio/opus" => "opus",
-        "audio/webm" => "weba",
-        "application/pdf" => "pdf",
-        "application/zip" | "application/x-zip" | "application/x-zip-compressed" => "zip",
-        _ => return None,
-    })
-}
-
-/// The URL's filename, giving an extensionless direct file the extension implied by
-/// its content-type (so a CDN image saves as name.png, not a bare name).
-fn filename_with_ext(url: &str, ctype: Option<&str>) -> String {
-    let name = url_filename(url);
-    if std::path::Path::new(&name).extension().is_none()
-        && let Some(ext) = ctype.and_then(ext_for_ctype)
-    {
-        return format!("{name}.{ext}");
-    }
-    name
 }
 
 fn browser_import_path_allowed(source: &std::path::Path, downloads: &std::path::Path) -> bool {
