@@ -3,6 +3,7 @@ mod aria2;
 mod autostart;
 mod browser_import;
 mod browser_rules;
+mod browser_takeover;
 mod collections;
 mod download_categories;
 mod download_files;
@@ -37,6 +38,14 @@ use browser_import::{
 #[cfg(test)]
 use browser_rules::default_rules;
 use browser_rules::{get_rules, load_rules, rules, save_rules, set_rules};
+#[cfg(test)]
+use browser_takeover::{BrowserReplayRequest, BrowserRequestHeader, BrowserResponseEvidence};
+use browser_takeover::{
+    BrowserTakeoverRequest, TakeoverClaimState, TakeoverResponseMeta, cancel_takeover_claim,
+    record_takeover_diagnostic, send_takeover_request, takeover_claim_json, takeover_claim_status,
+    takeover_claims, takeover_diagnostics, validate_resume_response, validate_takeover_prefix,
+    validate_takeover_request, validate_takeover_response, wait_for_takeover_cancellation,
+};
 #[cfg(test)]
 use download_categories::{category_auto_capture_additions, default_categories};
 use download_categories::{category_of, get_categories, load_categories, set_categories};
@@ -111,8 +120,6 @@ static SITE_CANCELLED: OnceCell<Mutex<HashSet<String>>> = OnceCell::new();
 static AUTH_TRANSFERS: OnceCell<Mutex<HashMap<String, AuthTransferControl>>> = OnceCell::new();
 static PENDING_AUTH_TRANSFERS: OnceCell<Mutex<HashMap<String, PreparedAuthenticatedTransfer>>> =
     OnceCell::new();
-static TAKEOVER_CLAIMS: OnceCell<Mutex<HashMap<String, TakeoverClaimState>>> = OnceCell::new();
-static TAKEOVER_DIAGNOSTICS: OnceCell<Mutex<VecDeque<Value>>> = OnceCell::new();
 /// Process groups for legacy ffmpeg HLS downloads, so Quit cannot orphan them.
 static AUX_PROCESSES: OnceCell<Mutex<HashSet<u32>>> = OnceCell::new();
 static APP: OnceCell<tauri::AppHandle> = OnceCell::new();
@@ -4152,215 +4159,12 @@ const MAX_BRIDGE_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_BRIDGE_WORKERS: usize = 32;
 const BRIDGE_PROTOCOL_VERSION: u32 = 3;
 const BRIDGE_PAIRING_WINDOW_MS: u64 = 60_000;
-const MAX_TAKEOVER_HEADERS: usize = 64;
-const MAX_TAKEOVER_HEADER_BYTES: usize = 64 * 1024;
 static BRIDGE_WORKERS: AtomicUsize = AtomicUsize::new(0);
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct BrowserRequestHeader {
-    name: String,
-    value: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct BrowserReplayRequest {
-    method: String,
-    url: String,
-    headers: Vec<BrowserRequestHeader>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct BrowserResponseEvidence {
-    status_code: u16,
-    content_type: String,
-    content_length: u64,
-    content_disposition: String,
-    content_encoding: String,
-    accept_ranges: String,
-    etag: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct BrowserTakeoverRequest {
-    claim_id: String,
-    url: String,
-    filename: String,
-    content_type: String,
-    request: BrowserReplayRequest,
-    response: BrowserResponseEvidence,
-}
-
-fn replay_header_allowed(name: &str) -> bool {
-    !matches!(
-        name,
-        "accept-encoding"
-            | "connection"
-            | "content-length"
-            | "host"
-            | "proxy-authorization"
-            | "proxy-connection"
-            | "range"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-    ) && !name.starts_with("proxy-")
-}
-
-fn takeover_headers(
-    headers: &[BrowserRequestHeader],
-) -> Result<reqwest::header::HeaderMap, String> {
-    if headers.len() > MAX_TAKEOVER_HEADERS {
-        return Err("browser supplied too many request headers".into());
-    }
-    let mut total_bytes = 0usize;
-    let mut output = reqwest::header::HeaderMap::new();
-    for header in headers {
-        let name = header.name.trim().to_ascii_lowercase();
-        total_bytes = total_bytes
-            .saturating_add(name.len())
-            .saturating_add(header.value.len());
-        if total_bytes > MAX_TAKEOVER_HEADER_BYTES {
-            return Err("browser request headers are too large".into());
-        }
-        if !replay_header_allowed(&name) {
-            return Err("browser request contains a non-replayable header".into());
-        }
-        let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| "browser request contains an invalid header name".to_string())?;
-        let value = reqwest::header::HeaderValue::from_str(&header.value)
-            .map_err(|_| "browser request contains an invalid header value".to_string())?;
-        output.append(name, value);
-    }
-    Ok(output)
-}
-
-fn validate_takeover_request(
-    request: &BrowserTakeoverRequest,
-) -> Result<reqwest::header::HeaderMap, String> {
-    if request.claim_id.is_empty()
-        || request.claim_id.len() > 128
-        || !request
-            .claim_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
-        return Err("browser takeover claim is invalid".into());
-    }
-    if request.request.method != "GET" {
-        return Err("browser request method cannot be replayed".into());
-    }
-    if request.url != request.request.url {
-        return Err("browser request URL does not match its response".into());
-    }
-    let parsed = reqwest::Url::parse(&request.url)
-        .map_err(|_| "browser request URL is invalid".to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("browser request URL is not HTTP".into());
-    }
-    if !(200..300).contains(&request.response.status_code) {
-        return Err("browser response was not downloadable".into());
-    }
-    let headers = takeover_headers(&request.request.headers)?;
-    if !headers.contains_key(reqwest::header::COOKIE)
-        && !headers.contains_key(reqwest::header::AUTHORIZATION)
-    {
-        return Err("browser request has no transferable authentication".into());
-    }
-    Ok(headers)
-}
-
-fn signature_kind(filename: &str, content_type: &str) -> Option<&'static str> {
-    let extension = std::path::Path::new(filename)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let content_type = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    match (extension.as_str(), content_type.as_str()) {
-        ("zip", _) | (_, "application/zip" | "application/x-zip-compressed") => Some("zip"),
-        ("pdf", _) | (_, "application/pdf") => Some("pdf"),
-        ("jpg" | "jpeg", _) | (_, "image/jpeg") => Some("jpeg"),
-        ("png", _) | (_, "image/png") => Some("png"),
-        ("gif", _) | (_, "image/gif") => Some("gif"),
-        ("7z", _) | (_, "application/x-7z-compressed") => Some("7z"),
-        ("rar", _) | (_, "application/vnd.rar" | "application/x-rar-compressed") => Some("rar"),
-        ("gz" | "gzip", _) | (_, "application/gzip" | "application/x-gzip") => Some("gzip"),
-        _ => None,
-    }
-}
-
-fn validate_takeover_prefix(
-    prefix: &[u8],
-    filename: &str,
-    content_type: &str,
-) -> Result<(), String> {
-    if prefix.is_empty() {
-        return Err("authenticated response had an empty body".into());
-    }
-    let extension = std::path::Path::new(filename)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "html" | "htm")
-        && matches!(
-            media_payload_issue_from_prefix(prefix),
-            Some(MediaPayloadIssue::Html)
-        )
-    {
-        return Err("authenticated response was a web page, not the requested file".into());
-    }
-    let matches = match signature_kind(filename, content_type) {
-        Some("zip") => {
-            prefix.starts_with(b"PK\x03\x04")
-                || prefix.starts_with(b"PK\x05\x06")
-                || prefix.starts_with(b"PK\x07\x08")
-        }
-        Some("pdf") => prefix.starts_with(b"%PDF-"),
-        Some("jpeg") => prefix.starts_with(&[0xff, 0xd8, 0xff]),
-        Some("png") => prefix.starts_with(b"\x89PNG\r\n\x1a\n"),
-        Some("gif") => prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a"),
-        Some("7z") => prefix.starts_with(b"7z\xbc\xaf\x27\x1c"),
-        Some("rar") => prefix.starts_with(b"Rar!\x1a\x07"),
-        Some("gzip") => prefix.starts_with(&[0x1f, 0x8b]),
-        Some(_) | None => true,
-    };
-    matches
-        .then_some(())
-        .ok_or_else(|| "authenticated response signature did not match the requested file".into())
-}
 
 #[derive(Clone)]
 struct AuthTransferControl {
     cancelled: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
-}
-
-#[derive(Clone)]
-struct TakeoverClaimState {
-    outcome: String,
-    gid: String,
-    reason: String,
-    updated_at: Instant,
-    cancelled: Arc<AtomicBool>,
-}
-
-struct TakeoverResponseMeta {
-    total: u64,
-    filename: String,
-    content_type: String,
-    etag: String,
-    resumable: bool,
 }
 
 struct AuthenticatedTransfer {
@@ -4392,233 +4196,6 @@ fn auth_transfers() -> &'static Mutex<HashMap<String, AuthTransferControl>> {
 
 fn pending_auth_transfers() -> &'static Mutex<HashMap<String, PreparedAuthenticatedTransfer>> {
     PENDING_AUTH_TRANSFERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn takeover_claims() -> &'static Mutex<HashMap<String, TakeoverClaimState>> {
-    TAKEOVER_CLAIMS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn takeover_diagnostics() -> &'static Mutex<VecDeque<Value>> {
-    TAKEOVER_DIAGNOSTICS.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-fn diagnostic_text(value: Option<&Value>, max_chars: usize) -> String {
-    value
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .chars()
-        .take(max_chars)
-        .collect()
-}
-
-fn record_takeover_diagnostic(value: &Value) {
-    let event = json!({
-        "at": now_ms() as u64,
-        "downloadId": value.get("downloadId").and_then(Value::as_i64).unwrap_or(-1),
-        "stage": diagnostic_text(value.get("stage"), 48),
-        "method": diagnostic_text(value.get("method"), 12),
-        "hasContext": value.get("hasContext").and_then(Value::as_bool).unwrap_or(false),
-        "hasCredentials": value.get("hasCredentials").and_then(Value::as_bool).unwrap_or(false),
-        "hasResponse": value.get("hasResponse").and_then(Value::as_bool).unwrap_or(false),
-        "outcome": diagnostic_text(value.get("outcome"), 24),
-        "reason": diagnostic_text(value.get("reason"), 240),
-    });
-    if let Ok(mut events) = takeover_diagnostics().lock() {
-        events.push_back(event.clone());
-        while events.len() > 64 {
-            events.pop_front();
-        }
-    }
-    eprintln!(
-        "DownMan takeover: id={} stage={} outcome={} reason={}",
-        event["downloadId"], event["stage"], event["outcome"], event["reason"]
-    );
-}
-
-fn takeover_claim_json(state: &TakeoverClaimState) -> Value {
-    json!({
-        "ok": true,
-        "outcome": state.outcome,
-        "gid": state.gid,
-        "reason": state.reason
-    })
-}
-
-fn takeover_claim_status(claim_id: &str) -> Value {
-    let Ok(mut claims) = takeover_claims().lock() else {
-        return json!({ "ok": true, "outcome": "missing" });
-    };
-    claims.retain(|_, state| state.updated_at.elapsed() < Duration::from_secs(10 * 60));
-    claims
-        .get(claim_id)
-        .map(takeover_claim_json)
-        .unwrap_or_else(|| json!({ "ok": true, "outcome": "missing" }))
-}
-
-async fn cancel_takeover_claim(claim_id: &str) -> Value {
-    let state = takeover_claims().lock().ok().and_then(|mut claims| {
-        let state = claims.get_mut(claim_id)?;
-        if state.outcome == "pending" {
-            state.cancelled.store(true, Ordering::Relaxed);
-            state.outcome = "cancelled".into();
-            state.reason = "browser resumed the original download".into();
-            state.updated_at = Instant::now();
-        }
-        Some(state.clone())
-    });
-    let Some(state) = state else {
-        return json!({ "ok": true, "outcome": "missing" });
-    };
-    takeover_claim_json(&state)
-}
-
-async fn wait_for_takeover_cancellation(cancelled: &AtomicBool) {
-    while !cancelled.load(Ordering::Relaxed) {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-fn content_type_base(value: &str) -> &str {
-    value.split(';').next().unwrap_or("").trim()
-}
-
-fn content_types_compatible(expected: &str, actual: &str) -> bool {
-    let expected = content_type_base(expected);
-    let actual = content_type_base(actual);
-    expected.is_empty()
-        || actual.is_empty()
-        || expected.eq_ignore_ascii_case(actual)
-        || expected.eq_ignore_ascii_case("application/octet-stream")
-        || actual.eq_ignore_ascii_case("application/octet-stream")
-}
-
-fn response_header(response: &reqwest::Response, name: reqwest::header::HeaderName) -> String {
-    response
-        .headers()
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string()
-}
-
-fn validate_takeover_response(
-    response: &reqwest::Response,
-    request: &BrowserTakeoverRequest,
-) -> Result<TakeoverResponseMeta, String> {
-    if response.status() != reqwest::StatusCode::OK {
-        return Err("authenticated source did not return a complete file".into());
-    }
-    let actual_type = response_header(response, reqwest::header::CONTENT_TYPE);
-    let expected_type = if request.response.content_type.trim().is_empty() {
-        request.content_type.as_str()
-    } else {
-        request.response.content_type.as_str()
-    };
-    if !content_types_compatible(expected_type, &actual_type) {
-        return Err("authenticated response type did not match the browser response".into());
-    }
-    if content_type_base(&actual_type).eq_ignore_ascii_case("text/html")
-        && !content_type_base(expected_type).eq_ignore_ascii_case("text/html")
-    {
-        return Err("authenticated response was a web page, not the requested file".into());
-    }
-    let content_encoding = response_header(response, reqwest::header::CONTENT_ENCODING);
-    if !content_encoding.is_empty() && !content_encoding.eq_ignore_ascii_case("identity") {
-        return Err("authenticated response used an unsupported content encoding".into());
-    }
-    let accept_ranges = response_header(response, reqwest::header::ACCEPT_RANGES);
-    let resumable = accept_ranges
-        .split(',')
-        .any(|value| value.trim().eq_ignore_ascii_case("bytes"));
-    let actual_length = response.content_length().unwrap_or(0);
-    let comparable_browser_length = request.response.content_encoding.trim().is_empty()
-        || request
-            .response
-            .content_encoding
-            .eq_ignore_ascii_case("identity");
-    if comparable_browser_length
-        && request.response.content_length > 0
-        && actual_length > 0
-        && request.response.content_length != actual_length
-    {
-        return Err("authenticated response size did not match the browser response".into());
-    }
-    let total = actual_length.max(request.response.content_length);
-    let etag = response_header(response, reqwest::header::ETAG);
-    if !request.response.etag.is_empty() && !etag.is_empty() && request.response.etag != etag {
-        return Err("authenticated response identity did not match the browser response".into());
-    }
-    let content_disposition = response_header(response, reqwest::header::CONTENT_DISPOSITION);
-    let filename = cd_filename(&content_disposition)
-        .or_else(|| cd_filename(&request.response.content_disposition))
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| request.filename.clone());
-    let filename = if filename.trim().is_empty() {
-        url_filename(&request.url)
-    } else {
-        filename
-    };
-    Ok(TakeoverResponseMeta {
-        total,
-        filename: output_filename_with_content_type(&filename, Some(&actual_type)),
-        content_type: actual_type,
-        etag,
-        resumable,
-    })
-}
-
-fn parse_content_range(value: &str) -> Option<(u64, u64)> {
-    let value = value.trim().strip_prefix("bytes ")?;
-    let (range, total) = value.split_once('/')?;
-    let (start, _) = range.split_once('-')?;
-    Some((start.parse().ok()?, total.parse().ok()?))
-}
-
-async fn send_takeover_request(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &reqwest::header::HeaderMap,
-    resume_at: Option<u64>,
-    etag: &str,
-) -> Result<reqwest::Response, String> {
-    let mut request = client
-        .get(url)
-        .headers(headers.clone())
-        .header(reqwest::header::ACCEPT_ENCODING, "identity");
-    if let Some(offset) = resume_at {
-        request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
-        if !etag.is_empty() && !etag.starts_with("W/") {
-            request = request.header(reqwest::header::IF_RANGE, etag);
-        }
-    }
-    request
-        .send()
-        .await
-        .map_err(|_| "native authenticated connection failed".to_string())
-}
-
-fn validate_resume_response(
-    response: &reqwest::Response,
-    completed: u64,
-    total: u64,
-    etag: &str,
-) -> Result<(), String> {
-    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        return Err("authenticated source refused a safe resume".into());
-    }
-    let content_range = response_header(response, reqwest::header::CONTENT_RANGE);
-    if parse_content_range(&content_range) != Some((completed, total)) {
-        return Err("authenticated source returned a mismatched byte range".into());
-    }
-    let resumed_etag = response_header(response, reqwest::header::ETAG);
-    if !etag.is_empty() && !resumed_etag.is_empty() && etag != resumed_etag {
-        return Err("authenticated source changed during resume".into());
-    }
-    let encoding = response_header(response, reqwest::header::CONTENT_ENCODING);
-    if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
-        return Err("authenticated resume used an unsupported content encoding".into());
-    }
-    Ok(())
 }
 
 impl AuthenticatedTransfer {
