@@ -3,6 +3,7 @@ mod aria2;
 mod autostart;
 mod browser_rules;
 mod collections;
+mod download_categories;
 mod file_naming;
 mod media_policy;
 mod preflight;
@@ -21,6 +22,9 @@ use autostart::{autostart_entry, desktop_exec_arg, repair_autostart_entry_at};
 #[cfg(test)]
 use browser_rules::default_rules;
 use browser_rules::{get_rules, load_rules, rules, save_rules, set_rules};
+#[cfg(test)]
+use download_categories::{category_auto_capture_additions, default_categories};
+use download_categories::{category_of, get_categories, load_categories, set_categories};
 #[cfg(test)]
 use file_naming::{
     FILESYSTEM_NAME_MAX_BYTES, MAX_OUTPUT_FILENAME_BYTES, normalized_output_filename,
@@ -107,8 +111,6 @@ static AUTO_TRACKERS: OnceCell<Mutex<Vec<String>>> = OnceCell::new();
 static HISTORY_LIMIT: AtomicUsize = AtomicUsize::new(500);
 /// A pending "open the Site Grabber for this URL" request from the extension.
 static GRAB_REQUEST: OnceCell<Mutex<Option<String>>> = OnceCell::new();
-/// Editable categories: each { name, exts[], folder } drives sorting + folders.
-static CATEGORIES: OnceCell<Mutex<Value>> = OnceCell::new();
 /// Download queues (definitions) and per-URL membership map.
 static QUEUES: OnceCell<Mutex<Value>> = OnceCell::new();
 static QMEMBER: OnceCell<Mutex<Value>> = OnceCell::new();
@@ -622,220 +624,6 @@ fn load_history() {
             save_history();
         }
     }
-}
-
-fn categories() -> &'static Mutex<Value> {
-    CATEGORIES.get_or_init(|| Mutex::new(default_categories()))
-}
-
-/// Default categories. The first whose ext list contains a file's extension wins;
-/// the category with an empty ext list is the catch-all.
-fn default_categories() -> Value {
-    json!([
-        {"name":"Video","exts":["mp4","mkv","webm","avi","mov","ts","m4v","flv","wmv","mpg","mpeg","ogv","3gp"],"folder":"Video"},
-        {"name":"Audio","exts":["mp3","flac","wav","aac","ogg","m4a","opus","wma"],"folder":"Audio"},
-        {"name":"Images","exts":["jpg","jpeg","png","gif","webp","svg","bmp","tiff","ico","heic"],"folder":"Images"},
-        {"name":"Documents","exts":["pdf","doc","docx","txt","epub","xls","xlsx","ppt","pptx","odt","rtf","csv","md"],"folder":"Documents"},
-        {"name":"Programs","exts":["exe","msi","appimage","rpm","apk","dmg","pkg","deb"],"folder":"Programs"},
-        {"name":"Archives","exts":["zip","rar","7z","tar","gz","xz","bz2","iso","img"],"folder":"Archives"},
-        {"name":"Other","exts":[],"folder":"Other"}
-    ])
-}
-
-fn categories_file() -> std::path::PathBuf {
-    state_dir().join(".downman-categories.json")
-}
-
-fn load_categories() {
-    if let Ok(s) = std::fs::read_to_string(categories_file())
-        && let Ok(v @ Value::Array(_)) = serde_json::from_str::<Value>(&s)
-        && let Ok(mut c) = categories().lock()
-    {
-        *c = v;
-    }
-}
-
-fn save_categories() {
-    if let Ok(c) = categories().lock()
-        && let Ok(s) = serde_json::to_string_pretty(&*c)
-    {
-        let _ = std::fs::write(categories_file(), s);
-    }
-}
-
-/// Resolve a folder string to an absolute path (absolute as-is, else under the base dir).
-fn resolve_folder(folder: &str) -> std::path::PathBuf {
-    let p = std::path::Path::new(folder);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        download_dir().join(folder)
-    }
-}
-
-/// Resolve a filename to (category name, absolute destination folder).
-fn category_of(name: &str) -> (String, std::path::PathBuf) {
-    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
-    if let Ok(guard) = categories().lock()
-        && let Value::Array(list) = &*guard
-    {
-        if !ext.is_empty() {
-            for c in list {
-                if let Some(exts) = c.get("exts").and_then(|e| e.as_array())
-                    && exts.iter().any(|e| {
-                        e.as_str()
-                            .map(|s| s.eq_ignore_ascii_case(&ext))
-                            .unwrap_or(false)
-                    })
-                {
-                    let folder = c.get("folder").and_then(|f| f.as_str()).unwrap_or("Other");
-                    let nm = c.get("name").and_then(|n| n.as_str()).unwrap_or("Other");
-                    return (nm.to_string(), resolve_folder(folder));
-                }
-            }
-        }
-        for c in list {
-            let empty = c
-                .get("exts")
-                .and_then(|e| e.as_array())
-                .map(|a| a.is_empty())
-                .unwrap_or(true);
-            if empty {
-                let folder = c.get("folder").and_then(|f| f.as_str()).unwrap_or("Other");
-                let nm = c.get("name").and_then(|n| n.as_str()).unwrap_or("Other");
-                return (nm.to_string(), resolve_folder(folder));
-            }
-        }
-    }
-    ("Other".to_string(), download_dir().join("Other"))
-}
-
-#[tauri::command]
-fn get_categories() -> Value {
-    let cats = categories()
-        .lock()
-        .map(|c| c.clone())
-        .unwrap_or_else(|_| default_categories());
-    if let Value::Array(arr) = cats {
-        let out: Vec<Value> = arr
-            .into_iter()
-            .map(|mut c| {
-                let folder = c
-                    .get("folder")
-                    .and_then(|f| f.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if let Value::Object(m) = &mut c {
-                    m.insert(
-                        "folderAbs".into(),
-                        json!(resolve_folder(&folder).display().to_string()),
-                    );
-                }
-                c
-            })
-            .collect();
-        return Value::Array(out);
-    }
-    default_categories()
-}
-
-fn category_exts(data: &Value) -> std::collections::HashSet<String> {
-    let mut set = std::collections::HashSet::new();
-    if let Value::Array(list) = data {
-        for c in list {
-            if let Some(exts) = c.get("exts").and_then(|e| e.as_array()) {
-                for e in exts {
-                    if let Some(s) = e.as_str() {
-                        let up = s.trim().trim_start_matches('.').to_uppercase();
-                        if !up.is_empty() {
-                            set.insert(up);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    set
-}
-
-/// Compute category types that should enter browser auto-capture. A type is added
-/// when the user just introduced it, or when it predates this synchronization feature
-/// and is not part of the broad built-in category defaults. Existing auto-capture
-/// entries are preserved and unchanged defaults do not become aggressive captures.
-fn category_auto_capture_additions(
-    previous: &Value,
-    current: &Value,
-    auto_exts: &[String],
-) -> Vec<String> {
-    let previous = category_exts(previous);
-    let current = category_exts(current);
-    let defaults = category_exts(&default_categories());
-    let existing: std::collections::HashSet<String> = auto_exts
-        .iter()
-        .map(|ext| ext.trim().trim_start_matches('.').to_uppercase())
-        .collect();
-    let mut added: Vec<String> = current
-        .into_iter()
-        .filter(|ext| {
-            !existing.contains(ext) && (!previous.contains(ext) || !defaults.contains(ext))
-        })
-        .collect();
-    added.sort();
-    added
-}
-
-#[tauri::command]
-fn set_categories(data: Value) -> Result<Value, String> {
-    let Value::Array(arr) = &data else {
-        return Err("categories must be a list".into());
-    };
-    // Keep only name/exts/folder; folderAbs is derived on read.
-    let cleaned: Vec<Value> = arr
-        .iter()
-        .map(|c| {
-            json!({
-                "name": c.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
-                "exts": c.get("exts").cloned().unwrap_or(json!([])),
-                "folder": c.get("folder").and_then(|f| f.as_str()).unwrap_or("").to_string(),
-            })
-        })
-        .collect();
-    let current = Value::Array(cleaned);
-    // Acquire both locks before changing either state, so the command cannot report
-    // failure after categories have already been committed.
-    let mut category_guard = categories()
-        .lock()
-        .map_err(|_| "category settings unavailable")?;
-    let mut rule_guard = rules()
-        .lock()
-        .map_err(|_| "browser interception settings unavailable")?;
-    let mut auto_exts: Vec<String> = rule_guard
-        .get("autoExts")
-        .and_then(|a| a.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| {
-                    x.as_str()
-                        .map(|s| s.trim().trim_start_matches('.').to_uppercase())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let added = category_auto_capture_additions(&category_guard, &current, &auto_exts);
-    if !added.is_empty() {
-        auto_exts.extend(added.iter().cloned());
-        auto_exts.sort();
-        auto_exts.dedup();
-        rule_guard["autoExts"] = json!(auto_exts);
-    }
-    *category_guard = current;
-    drop(category_guard);
-    drop(rule_guard);
-    save_categories();
-    if !added.is_empty() {
-        save_rules();
-    }
-    Ok(json!({ "added": added }))
 }
 
 fn queues() -> &'static Mutex<Value> {

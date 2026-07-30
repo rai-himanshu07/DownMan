@@ -1,4 +1,4 @@
-use crate::{category_of, url_utils::ext_for_ctype};
+use crate::{download_categories::category_of, url_utils::ext_for_ctype};
 use once_cell::sync::OnceCell;
 use std::{
     collections::HashSet,
