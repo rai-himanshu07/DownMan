@@ -24,6 +24,7 @@ mod profiles;
 mod queue_runtime;
 mod remote;
 mod routing;
+mod runtime_monitor;
 mod scheduler;
 mod search;
 mod settings;
@@ -132,6 +133,7 @@ use routing::{
     is_direct_file_url, is_known_ytdlp_host, is_stream_manifest, is_torrent_like,
     route_from_media_evidence, should_shortcut_site_to_direct,
 };
+use runtime_monitor::{monitor_global_stat, release_inhibitor, restore_paused, start_telemetry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use settings::{download_dir, legacy_state_dir, load_download_dir, set_download_dir, state_dir};
@@ -145,11 +147,11 @@ use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use system::{find_binary as which, set_auto_extract, set_av_scan};
+use system::{set_auto_extract, set_av_scan};
 use task_utils::{is_superseded, task_name, url_of_task};
 use tauri::Manager;
 use trackers::{
@@ -174,29 +176,19 @@ static ASK_BEFORE: AtomicBool = AtomicBool::new(true);
 static ORGANIZE: AtomicBool = AtomicBool::new(true);
 /// Power off the machine once every download has finished.
 static SHUTDOWN_WHEN_DONE: AtomicBool = AtomicBool::new(false);
-/// Keep the machine awake (inhibit sleep) while anything is downloading.
-static POWER_BLOCK: AtomicBool = AtomicBool::new(true);
 /// Tray "Speed limit" toggle state + the limit it applies.
 static LIMIT_ON: AtomicBool = AtomicBool::new(false);
 static LIMIT_VAL: OnceCell<Mutex<String>> = OnceCell::new();
 static TRAY_LIMIT: OnceCell<tauri::menu::CheckMenuItem<tauri::Wry>> = OnceCell::new();
-/// Held systemd-inhibit child while downloads are active.
-static INHIBITOR: OnceCell<Mutex<Option<Child>>> = OnceCell::new();
 /// Auto-retry bookkeeping: source URL -> attempts made.
 static RETRIES: OnceCell<Mutex<HashMap<String, u32>>> = OnceCell::new();
 /// Collection inspector session -> currently running media job (one at a time).
 static COLLECTION_ACTIVE_JOBS: OnceCell<Mutex<HashMap<String, String>>> = OnceCell::new();
-/// The completion watcher and telemetry loop run together; share their aria2 stat sample.
-static MONITOR_GLOBAL_STAT: OnceCell<Mutex<Option<(Instant, Value)>>> = OnceCell::new();
 /// Authentication secrets are intentionally memory-only and disappear on restart.
 static JOB_PASSWORDS: OnceCell<Mutex<HashMap<String, String>>> = OnceCell::new();
 
 fn limit_val() -> &'static Mutex<String> {
     LIMIT_VAL.get_or_init(|| Mutex::new("1M".into()))
-}
-
-fn inhibitor() -> &'static Mutex<Option<Child>> {
-    INHIBITOR.get_or_init(|| Mutex::new(None))
 }
 
 fn aux_processes() -> &'static Mutex<HashSet<u32>> {
@@ -209,19 +201,6 @@ fn retries() -> &'static Mutex<HashMap<String, u32>> {
 
 fn collection_active_jobs() -> &'static Mutex<HashMap<String, String>> {
     COLLECTION_ACTIVE_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn monitor_global_stat(client: &Aria2) -> Option<Value> {
-    let cache = MONITOR_GLOBAL_STAT.get_or_init(|| Mutex::new(None));
-    let mut cached = cache.lock().ok()?;
-    if let Some((sampled_at, value)) = cached.as_ref()
-        && sampled_at.elapsed() < Duration::from_millis(1500)
-    {
-        return Some(value.clone());
-    }
-    let value = tauri::async_runtime::block_on(client.global_stat()).ok()?;
-    *cached = Some((Instant::now(), value.clone()));
-    Some(value)
 }
 
 fn job_passwords() -> &'static Mutex<HashMap<String, String>> {
@@ -1509,28 +1488,7 @@ fn terminate_owned_process_groups() {
                 .status();
         }
     }
-    if let Ok(mut guard) = inhibitor().lock()
-        && let Some(child) = guard.take()
-    {
-        stop_process_group(child);
-    }
-}
-
-fn stop_process_group(mut child: Child) {
-    let pid = child.id();
-    let _ = Command::new("kill")
-        .args(["-TERM", "--", &format!("-{pid}")])
-        .status();
-    for _ in 0..20 {
-        if child.try_wait().ok().flatten().is_some() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .status();
-    let _ = child.wait();
+    release_inhibitor();
 }
 
 fn spawn_reaped(mut command: Command) {
@@ -3903,7 +3861,7 @@ fn set_confirm_downloads(enable: bool) {
 
 #[tauri::command]
 fn set_power_block(enable: bool) {
-    POWER_BLOCK.store(enable, Ordering::Relaxed);
+    runtime_monitor::set_power_block(enable);
 }
 
 /// Sync the tray "Speed limit" toggle with the limit configured in Settings.
@@ -4240,20 +4198,17 @@ fn notify(title: &str, body: &str) {
     }
 }
 
+fn update_tray_tooltip(tooltip: &str) {
+    if let Some(app) = APP.get()
+        && let Some(tray) = app.tray_by_id("downman-tray")
+    {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
 /// Best-effort virus scan of a finished file via clamscan.
 fn av_scan_path(path: &str) {
     system::av_scan_path(path, notify);
-}
-
-#[cfg(not(target_os = "linux"))]
-fn fmt_speed(b: u64) -> String {
-    if b >= 1024 * 1024 {
-        format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0))
-    } else if b >= 1024 {
-        format!("{:.0} KiB", b as f64 / 1024.0)
-    } else {
-        format!("{b} B")
-    }
 }
 
 /// Offer a copied link as a pending download (confirm sheet + probe).
@@ -4300,172 +4255,6 @@ fn offer_clipboard_download(url: String) {
             });
         });
     }
-}
-
-/// Live telemetry loop: tray tooltip (speed + count), dock/launcher progress via
-/// the Unity LauncherEntry DBus protocol, and a sleep inhibitor while busy.
-fn start_telemetry() {
-    std::thread::spawn(|| {
-        #[cfg(not(target_os = "linux"))]
-        let mut last_tip = String::new();
-        let mut last_dock = (false, -1i64);
-        let has_gdbus = which("gdbus").is_some();
-        let has_inhibit = which("systemd-inhibit").is_some();
-        loop {
-            std::thread::sleep(Duration::from_secs(2));
-            let Some(c) = ARIA2.get() else { continue };
-            let Some(stat) = monitor_global_stat(c) else {
-                continue;
-            };
-            let num = |k: &str| {
-                stat.get(k)
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0)
-            };
-            #[cfg(not(target_os = "linux"))]
-            let speed = num("downloadSpeed");
-            let site_active = site_jobs()
-                .lock()
-                .map(|j| {
-                    j.iter()
-                        .filter(|x| x.get("status").and_then(|s| s.as_str()) == Some("active"))
-                        .count() as u64
-                })
-                .unwrap_or(0);
-            let busy = num("numActive") + site_active;
-
-            // Some Linux AppIndicator hosts intermittently repaint menu labels with
-            // no foreground color when the tooltip changes while the menu is open.
-            // Keep the stable startup tooltip there; other platforms retain telemetry.
-            #[cfg(not(target_os = "linux"))]
-            {
-                let tip = if busy > 0 {
-                    format!("DownMan — ↓ {}/s · {} active", fmt_speed(speed), busy)
-                } else {
-                    "DownMan — idle".to_string()
-                };
-                if tip != last_tip {
-                    if let Some(app) = APP.get() {
-                        if let Some(tray) = app.tray_by_id("downman-tray") {
-                            let _ = tray.set_tooltip(Some(tip.as_str()));
-                        }
-                    }
-                    last_tip = tip;
-                }
-            }
-
-            // Dock/launcher progress bar (GNOME/KDE honor the Unity protocol).
-            if has_gdbus {
-                let mut done = 0u64;
-                let mut total = 0u64;
-                if let Ok(act) = tauri::async_runtime::block_on(c.tell_active())
-                    && let Some(arr) = act.as_array()
-                {
-                    for t in arr {
-                        let g = |k: &str| {
-                            t.get(k)
-                                .and_then(|v| v.as_str())
-                                .and_then(|s| s.parse::<u64>().ok())
-                                .unwrap_or(0)
-                        };
-                        let tl = g("totalLength");
-                        if tl > 0 {
-                            total += tl;
-                            done += g("completedLength");
-                        }
-                    }
-                }
-                let visible = busy > 0 && total > 0;
-                let pct = if total > 0 {
-                    ((done as f64 / total as f64) * 100.0) as i64
-                } else {
-                    -1
-                };
-                if (visible, pct) != last_dock {
-                    last_dock = (visible, pct);
-                    let frac = (pct.max(0) as f64) / 100.0;
-                    let props = format!(
-                        "{{'progress': <{frac:.4}>, 'progress-visible': <{visible}>, 'count': <int64 {busy}>, 'count-visible': <{}>}}",
-                        busy > 0
-                    );
-                    let _ = Command::new("gdbus")
-                        .args([
-                            "emit",
-                            "--session",
-                            "--object-path",
-                            "/app/downman/LauncherEntry",
-                            "--signal",
-                            "com.canonical.Unity.LauncherEntry.Update",
-                            "application://downman.desktop",
-                            &props,
-                        ])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-            }
-
-            // Sleep inhibitor: hold while busy, release when idle or disabled.
-            let mut guard = inhibitor().lock().unwrap_or_else(|e| e.into_inner());
-            if has_inhibit && POWER_BLOCK.load(Ordering::Relaxed) && busy > 0 {
-                if guard.is_none() {
-                    let mut command = Command::new("systemd-inhibit");
-                    command
-                        .args([
-                            "--what=sleep:idle",
-                            "--who=DownMan",
-                            "--why=Downloads in progress",
-                            "--mode=block",
-                            "sleep",
-                            "infinity",
-                        ])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    command.process_group(0);
-                    *guard = command.spawn().ok();
-                }
-            } else if let Some(child) = guard.take() {
-                stop_process_group(child);
-            }
-        }
-    });
-}
-
-/// aria2 reports 0/0 for paused downloads reloaded from a saved session until
-/// they are touched. Right after launch, briefly unpause then re-pause each one
-/// so the real progress (read from the .aria2 control file) shows immediately.
-fn restore_paused() {
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(3));
-        let c = match ARIA2.get() {
-            Some(c) => c,
-            None => return,
-        };
-        let waiting = match tauri::async_runtime::block_on(c.tell_waiting()) {
-            Ok(w) => w,
-            Err(_) => return,
-        };
-        let paused: Vec<String> = waiting
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter(|t| t.get("status").and_then(|s| s.as_str()) == Some("paused"))
-                    .filter_map(|t| t.get("gid").and_then(|g| g.as_str()).map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if paused.is_empty() {
-            return;
-        }
-        for gid in &paused {
-            let _ = tauri::async_runtime::block_on(c.unpause(gid));
-        }
-        std::thread::sleep(Duration::from_millis(900));
-        for gid in &paused {
-            let _ = tauri::async_runtime::block_on(c.pause(gid));
-        }
-    });
 }
 
 /// Background watcher: fires completion notifications, runs AV scans, and
@@ -5028,7 +4817,7 @@ pub fn run() {
             }
             start_clipboard_watch(offer_clipboard_download);
             start_metered_watch(notify);
-            start_telemetry();
+            start_telemetry(update_tray_tooltip);
             start_subscription_poller();
             start_app_update_check();
             Ok(())
