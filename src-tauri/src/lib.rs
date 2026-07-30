@@ -24,6 +24,7 @@ mod routing;
 mod scheduler;
 mod search;
 mod settings;
+mod site_grabber;
 mod site_jobs;
 mod state_db;
 mod subscriptions;
@@ -125,6 +126,7 @@ use routing::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use settings::{download_dir, legacy_state_dir, load_download_dir, set_download_dir, state_dir};
+use site_grabber::{clear_grab_request, grab_request, grabbed, load_grabbed, mark_grabbed};
 use site_jobs::{site_cancelled, site_jobs, site_processes, update_site_job};
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(test)]
@@ -161,10 +163,6 @@ static ASK_BEFORE: AtomicBool = AtomicBool::new(true);
 static ORGANIZE: AtomicBool = AtomicBool::new(true);
 /// Power off the machine once every download has finished.
 static SHUTDOWN_WHEN_DONE: AtomicBool = AtomicBool::new(false);
-/// URLs whose downloads came from the Site Grabber (kept out of the main lists).
-static GRABBED: OnceCell<Mutex<Value>> = OnceCell::new();
-/// A pending "open the Site Grabber for this URL" request from the extension.
-static GRAB_REQUEST: OnceCell<Mutex<Option<String>>> = OnceCell::new();
 /// Watch the clipboard for copied download links (opt-in from Settings).
 static CLIPBOARD_WATCH: AtomicBool = AtomicBool::new(false);
 /// Auto-pause downloads while on a metered connection (hotspot etc.).
@@ -2647,47 +2645,6 @@ fn yt_search_download(id: String, profile_id: Option<String>) -> Result<Value, S
         }
     });
     Ok(json!({ "queued": count }))
-}
-
-fn grabbed() -> &'static Mutex<Value> {
-    GRABBED.get_or_init(|| Mutex::new(json!({})))
-}
-fn grabbed_file() -> std::path::PathBuf {
-    state_dir().join(".downman-grabbed.json")
-}
-fn load_grabbed() {
-    if let Ok(s) = std::fs::read_to_string(grabbed_file())
-        && let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(&s)
-        && let Ok(mut g) = grabbed().lock()
-    {
-        *g = v;
-    }
-}
-fn save_grabbed() {
-    if let Ok(g) = grabbed().lock()
-        && let Ok(s) = serde_json::to_string(&*g)
-    {
-        let _ = std::fs::write(grabbed_file(), s);
-    }
-}
-fn mark_grabbed(url: &str) {
-    if let Ok(mut g) = grabbed().lock()
-        && let Value::Object(m) = &mut *g
-    {
-        m.insert(url.to_string(), json!(true));
-    }
-    save_grabbed();
-}
-
-fn grab_request() -> &'static Mutex<Option<String>> {
-    GRAB_REQUEST.get_or_init(|| Mutex::new(None))
-}
-
-#[tauri::command]
-fn clear_grab_request() {
-    if let Ok(mut g) = grab_request().lock() {
-        *g = None;
-    }
 }
 
 fn start_engine() -> Result<Child, String> {
