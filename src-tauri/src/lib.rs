@@ -5136,6 +5136,199 @@ async fn run_bridge_action(action: &str, gid: String) -> Result<(), String> {
     }
 }
 
+fn handle_bridge_add(value: &Value) -> bool {
+    let mut ok = false;
+    let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
+    let uris: Vec<String> = value
+        .get("uris")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(unwrap_media_url))
+                .collect()
+        })
+        .unwrap_or_default();
+    let options = value.get("options").cloned().unwrap_or(json!({}));
+    let profile = resolve_download_profile(options.get("profileId").and_then(Value::as_str))
+        .unwrap_or_default();
+    let url = uris.first().cloned().unwrap_or_default();
+    let format = options
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("best")
+        .to_string();
+    let referer = options
+        .get("referer")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let cookies = options
+        .get("cookies")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let element = options.get("elem").and_then(Value::as_str);
+    let has_stream = options
+        .get("hasStream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let browser_filename = options
+        .get("filename")
+        .and_then(Value::as_str)
+        .and_then(|name| name.rsplit(['/', '\\']).next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            output_filename_with_content_type(
+                name,
+                options.get("contentType").and_then(Value::as_str),
+            )
+        });
+    let routing = if kind == "browser" {
+        Routing::just(Route::Aria2)
+    } else {
+        tauri::async_runtime::block_on(decide_route(
+            &url,
+            kind,
+            element,
+            has_stream,
+            None,
+            referer.as_deref(),
+        ))
+    };
+
+    if routing.route == Route::Ytdlp && !url.is_empty() {
+        let subtitles = options
+            .get("subs")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let sponsorblock = options
+            .get("sponsorblock")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let prompt = value.get("prompt").and_then(Value::as_bool).unwrap_or(true);
+        if prompt && ASK_BEFORE.load(Ordering::Relaxed) {
+            let id = format!("pend-{}", now_ms());
+            let title = options
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty())
+                .map(String::from);
+            let quality = options
+                .get("quality")
+                .and_then(Value::as_str)
+                .unwrap_or(format.as_str())
+                .to_string();
+            let name = title.unwrap_or_else(|| url_filename(&url));
+            notify("DownMan — confirm video", &name);
+            if let Ok(mut pending) = pending().lock() {
+                pending.push(json!({
+                    "id": id, "url": url, "kind": "site",
+                    "filename": name, "size": "0", "category": "Video",
+                    "quality": quality, "format": format,
+                    "referer": referer, "cookies": cookies,
+                    "subs": subtitles, "sponsorblock": sponsorblock,
+                    "profileId": profile.id, "profile": profile,
+                    "status": "ready"
+                }));
+            }
+            focus_main();
+        } else {
+            let _ = start_site_download(
+                url,
+                MediaDownloadOptions {
+                    format,
+                    referer,
+                    cookies,
+                    subs: subtitles,
+                    sponsorblock,
+                    out_dir: None,
+                    out_name: None,
+                    elem: None,
+                    paused: false,
+                    profile,
+                },
+            );
+        }
+        ok = true;
+    } else {
+        let prompt = value.get("prompt").and_then(Value::as_bool).unwrap_or(true);
+        let is_magnet = url.starts_with("magnet:");
+        let is_torrent_url = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .ends_with(".torrent");
+        let promptable = prompt
+            && ASK_BEFORE.load(Ordering::Relaxed)
+            && uris.len() == 1
+            && url.starts_with("http")
+            && !is_magnet
+            && !is_torrent_url;
+        if promptable {
+            let id = format!("pend-{}", now_ms());
+            let filename = browser_filename
+                .clone()
+                .unwrap_or_else(|| filename_with_ext(&url, routing.ctype.as_deref()));
+            let category = category_of(&filename).0;
+            notify("DownMan — confirm download", &filename);
+            if let Ok(mut pending) = pending().lock() {
+                pending.push(json!({
+                    "id": id, "url": url, "filename": filename,
+                    "size": "0", "category": category,
+                    "referer": referer, "status": "probing"
+                }));
+            }
+            focus_main();
+            let pending_id = id.clone();
+            let probe_url_value = url.clone();
+            let probe_referer = referer.clone();
+            tauri::async_runtime::spawn(async move {
+                let (filename, size) = probe_url(probe_url_value, probe_referer).await;
+                update_pending(&pending_id, |pending| {
+                    pending["size"] = json!(size.to_string());
+                    if let Some(filename) = filename
+                        && !filename.trim().is_empty()
+                    {
+                        pending["category"] = json!(category_of(&filename).0);
+                        pending["filename"] = json!(filename);
+                    }
+                    pending["status"] = json!("ready");
+                });
+            });
+            ok = true;
+        } else if let Some(client) = ARIA2.get() {
+            let mut aria_options = serde_json::Map::new();
+            if let Some(referer) = options.get("referer") {
+                aria_options.insert("referer".into(), referer.clone());
+            }
+            let direct_file = url.starts_with("http") && !is_magnet && !is_torrent_url;
+            if direct_file {
+                let filename = browser_filename
+                    .clone()
+                    .unwrap_or_else(|| filename_with_ext(&url, routing.ctype.as_deref()));
+                let destination_dir = if ORGANIZE.load(Ordering::Relaxed) {
+                    category_of(&filename).1
+                } else {
+                    download_dir()
+                };
+                let output_name = unique_out(&destination_dir, &filename);
+                aria_options.insert("dir".into(), json!(destination_dir.display().to_string()));
+                aria_options.insert("out".into(), json!(output_name));
+            }
+            let result =
+                tauri::async_runtime::block_on(client.add_uri(uris, Value::Object(aria_options)));
+            if let Ok(gid) = &result {
+                mark_download_added(gid);
+                if direct_file && let Ok(mut explicit_destinations) = no_organize().lock() {
+                    explicit_destinations.insert(gid.clone());
+                }
+            }
+            ok = result.is_ok();
+        }
+    }
+    ok
+}
+
 fn handle_bridge_request(mut req: tiny_http::Request) {
     // Local-security gate: a web page must not be able to drive the bridge.
     // Browser fetches carry an Origin header — allow extension origins and
@@ -5507,210 +5700,7 @@ fn handle_bridge_request(mut req: tiny_http::Request) {
         return;
     }
 
-    let mut ok = false;
-    {
-        let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
-        // Unwrap viewer wrappers (e.g. a /media?url=<file> wrapper) at the door so
-        // no downstream path can hand an unsupported wrapper to yt-dlp or aria2,
-        // regardless of which (possibly stale) caller sent it.
-        let uris: Vec<String> = v
-            .get("uris")
-            .and_then(|u| u.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(unwrap_media_url))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let opts = v.get("options").cloned().unwrap_or(json!({}));
-        let profile =
-            resolve_download_profile(opts.get("profileId").and_then(|value| value.as_str()))
-                .unwrap_or_default();
-        let url0 = uris.first().cloned().unwrap_or_default();
-        let format = opts
-            .get("format")
-            .and_then(|f| f.as_str())
-            .unwrap_or("best")
-            .to_string();
-        let referer = opts
-            .get("referer")
-            .and_then(|r| r.as_str())
-            .map(String::from);
-        let cookies = opts
-            .get("cookies")
-            .and_then(|r| r.as_str())
-            .map(String::from);
-        let elem = opts.get("elem").and_then(|e| e.as_str());
-        let has_stream = opts
-            .get("hasStream")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
-        let browser_filename = opts
-            .get("filename")
-            .and_then(|name| name.as_str())
-            .and_then(|name| name.rsplit(['/', '\\']).next())
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(|name| {
-                output_filename_with_content_type(
-                    name,
-                    opts.get("contentType").and_then(Value::as_str),
-                )
-            });
-        // Smart routing: choose the engine by evidence (URL shape, DOM context,
-        // then a content-type probe) instead of defaulting unknowns to yt-dlp.
-        let routing = if kind == "browser" {
-            // chrome.downloads already identified this as a file. Keep the
-            // takeover path local and fast so filename finalization is never
-            // held behind a remote HEAD probe.
-            Routing::just(Route::Aria2)
-        } else {
-            tauri::async_runtime::block_on(decide_route(
-                &url0,
-                kind,
-                elem,
-                has_stream,
-                None,
-                referer.as_deref(),
-            ))
-        };
-
-        if routing.route == Route::Ytdlp && !url0.is_empty() {
-            // Page/stream captures via yt-dlp. Pop a confirmation dialog first
-            // (unless the caller opted out or confirmations are disabled).
-            let subs = opts.get("subs").and_then(|s| s.as_bool()).unwrap_or(false);
-            let sponsorblock = opts
-                .get("sponsorblock")
-                .and_then(|s| s.as_bool())
-                .unwrap_or(false);
-            let prompt = v.get("prompt").and_then(|p| p.as_bool()).unwrap_or(true);
-            if prompt && ASK_BEFORE.load(Ordering::Relaxed) {
-                let id = format!("pend-{}", now_ms());
-                let title = opts
-                    .get("title")
-                    .and_then(|t| t.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                let quality = opts
-                    .get("quality")
-                    .and_then(|q| q.as_str())
-                    .unwrap_or(format.as_str())
-                    .to_string();
-                let name = title.unwrap_or_else(|| url_filename(&url0));
-                notify("DownMan — confirm video", &name);
-                if let Ok(mut p) = pending().lock() {
-                    p.push(json!({
-                        "id": id, "url": url0, "kind": "site",
-                        "filename": name, "size": "0", "category": "Video",
-                        "quality": quality, "format": format,
-                        "referer": referer, "cookies": cookies,
-                        "subs": subs, "sponsorblock": sponsorblock,
-                        "profileId": profile.id, "profile": profile,
-                        "status": "ready"
-                    }));
-                }
-                focus_main();
-            } else {
-                let _ = start_site_download(
-                    url0,
-                    MediaDownloadOptions {
-                        format,
-                        referer,
-                        cookies,
-                        subs,
-                        sponsorblock,
-                        out_dir: None,
-                        out_name: None,
-                        elem: None,
-                        paused: false,
-                        profile,
-                    },
-                );
-            }
-            ok = true;
-        } else {
-            // Direct files / torrents / magnets go to aria2. For ordinary http(s)
-            // files from the browser we first pop a confirmation dialog
-            // (unless the caller opted out, e.g. the batch image grabber).
-            let prompt = v.get("prompt").and_then(|p| p.as_bool()).unwrap_or(true);
-            let is_magnet = url0.starts_with("magnet:");
-            let is_torrent_url = url0
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("")
-                .ends_with(".torrent");
-            let promptable = prompt
-                && ASK_BEFORE.load(Ordering::Relaxed)
-                && uris.len() == 1
-                && url0.starts_with("http")
-                && !is_magnet
-                && !is_torrent_url;
-            if promptable {
-                let id = format!("pend-{}", now_ms());
-                let fname = browser_filename
-                    .clone()
-                    .unwrap_or_else(|| filename_with_ext(&url0, routing.ctype.as_deref()));
-                let cat = category_of(&fname).0;
-                // Browser-initiated: the window often can't raise over the
-                // browser (Wayland), so notify so it never feels like nothing happened.
-                notify("DownMan — confirm download", &fname);
-                if let Ok(mut p) = pending().lock() {
-                    p.push(json!({
-                        "id": id, "url": url0, "filename": fname,
-                        "size": "0", "category": cat,
-                        "referer": referer, "status": "probing"
-                    }));
-                }
-                focus_main();
-                let id2 = id.clone();
-                let url2 = url0.clone();
-                let ref2 = referer.clone();
-                tauri::async_runtime::spawn(async move {
-                    let (fname_opt, size) = probe_url(url2, ref2).await;
-                    update_pending(&id2, |p| {
-                        p["size"] = json!(size.to_string());
-                        if let Some(f) = fname_opt
-                            && !f.trim().is_empty()
-                        {
-                            p["category"] = json!(category_of(&f).0);
-                            p["filename"] = json!(f);
-                        }
-                        p["status"] = json!("ready");
-                    });
-                });
-                ok = true;
-            } else if let Some(c) = ARIA2.get() {
-                let mut a2 = serde_json::Map::new();
-                if let Some(r) = opts.get("referer") {
-                    a2.insert("referer".into(), r.clone());
-                }
-                // Ordinary http file: place it in its final folder under a unique
-                // name so concurrent same-name downloads never clobber each other.
-                let direct_file = url0.starts_with("http") && !is_magnet && !is_torrent_url;
-                if direct_file {
-                    let fname = browser_filename
-                        .clone()
-                        .unwrap_or_else(|| filename_with_ext(&url0, routing.ctype.as_deref()));
-                    let tdir = if ORGANIZE.load(Ordering::Relaxed) {
-                        category_of(&fname).1
-                    } else {
-                        download_dir()
-                    };
-                    let out = unique_out(&tdir, &fname);
-                    a2.insert("dir".into(), json!(tdir.display().to_string()));
-                    a2.insert("out".into(), json!(out));
-                }
-                let res = tauri::async_runtime::block_on(c.add_uri(uris, Value::Object(a2)));
-                if let Ok(gid) = &res {
-                    mark_download_added(gid);
-                    if direct_file && let Ok(mut s) = no_organize().lock() {
-                        s.insert(gid.clone());
-                    }
-                }
-                ok = res.is_ok();
-            }
-        }
-    }
+    let ok = handle_bridge_add(&v);
     let _ = req.respond(
         tiny_http::Response::from_string(if ok {
             "{\"ok\":true}"
