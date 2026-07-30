@@ -5,6 +5,7 @@ mod browser_bridge;
 mod browser_import;
 mod browser_rules;
 mod browser_takeover;
+mod clipboard;
 mod collections;
 mod download_categories;
 mod download_files;
@@ -66,6 +67,7 @@ use browser_takeover::{
     record_takeover_diagnostic, start_prepared_authenticated_transfer, takeover_claim_json,
     takeover_claim_status, takeover_claims, takeover_diagnostics,
 };
+use clipboard::{set_clipboard_watch, start_clipboard_watch};
 #[cfg(test)]
 use download_categories::{category_auto_capture_additions, default_categories};
 use download_categories::{category_of, get_categories, load_categories, set_categories};
@@ -122,11 +124,11 @@ use queue_runtime::{
 };
 use rand::RngExt;
 use remote::{RemoteActions, remote_list_json as remote_list_json_service};
-use routing::{Route, Routing, decide_route, is_direct_file_url, is_torrent_like};
+use routing::{Route, Routing, decide_route};
 #[cfg(test)]
 use routing::{
-    is_known_ytdlp_host, is_stream_manifest, route_from_media_evidence,
-    should_shortcut_site_to_direct,
+    is_direct_file_url, is_known_ytdlp_host, is_stream_manifest, is_torrent_like,
+    route_from_media_evidence, should_shortcut_site_to_direct,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -170,8 +172,6 @@ static ASK_BEFORE: AtomicBool = AtomicBool::new(true);
 static ORGANIZE: AtomicBool = AtomicBool::new(true);
 /// Power off the machine once every download has finished.
 static SHUTDOWN_WHEN_DONE: AtomicBool = AtomicBool::new(false);
-/// Watch the clipboard for copied download links (opt-in from Settings).
-static CLIPBOARD_WATCH: AtomicBool = AtomicBool::new(false);
 /// Auto-pause downloads while on a metered connection (hotspot etc.).
 static METERED_PAUSE: AtomicBool = AtomicBool::new(true);
 static PAUSED_BY_METER: AtomicBool = AtomicBool::new(false);
@@ -3903,11 +3903,6 @@ fn set_confirm_downloads(enable: bool) {
 }
 
 #[tauri::command]
-fn set_clipboard_watch(enable: bool) {
-    CLIPBOARD_WATCH.store(enable, Ordering::Relaxed);
-}
-
-#[tauri::command]
 fn set_metered_pause(enable: bool) {
     METERED_PAUSE.store(enable, Ordering::Relaxed);
 }
@@ -4311,49 +4306,6 @@ fn offer_clipboard_download(url: String) {
             });
         });
     }
-}
-
-/// Background clipboard watcher: offer copied direct-file/magnet/torrent links
-/// even while the window is hidden in the tray.
-fn start_clipboard_watch() {
-    std::thread::spawn(|| {
-        let mut cb: Option<arboard::Clipboard> = None;
-        let mut last = String::new();
-        loop {
-            std::thread::sleep(Duration::from_millis(1500));
-            if !CLIPBOARD_WATCH.load(Ordering::Relaxed) {
-                continue;
-            }
-            if cb.is_none() {
-                cb = arboard::Clipboard::new().ok();
-            }
-            let Some(c) = cb.as_mut() else { continue };
-            let txt = match c.get_text() {
-                Ok(t) => t.trim().to_string(),
-                Err(_) => continue,
-            };
-            if txt.is_empty() || txt == last {
-                continue;
-            }
-            last = txt.clone();
-            if txt.len() > 2000 {
-                continue; // a copied document, not a link
-            }
-            let first = txt.split_whitespace().next().unwrap_or("");
-            if !(first.starts_with("http://")
-                || first.starts_with("https://")
-                || first.starts_with("magnet:?"))
-            {
-                continue;
-            }
-            // Only offer clearly-downloadable links (files, magnets, torrents) —
-            // not every page URL the user happens to copy.
-            let u = unwrap_media_url(first);
-            if u.starts_with("magnet:") || is_torrent_like(&u) || is_direct_file_url(&u) {
-                offer_clipboard_download(u);
-            }
-        }
-    });
 }
 
 /// True when NetworkManager says the active connection is (probably) metered.
@@ -5147,7 +5099,7 @@ pub fn run() {
                     });
                 });
             }
-            start_clipboard_watch();
+            start_clipboard_watch(offer_clipboard_download);
             start_metered_watch();
             start_telemetry();
             start_subscription_poller();
