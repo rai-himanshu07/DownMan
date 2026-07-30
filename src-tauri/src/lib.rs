@@ -17,6 +17,7 @@ mod media_jobs;
 mod media_policy;
 mod media_progress;
 mod media_routing;
+mod network_policy;
 mod pending;
 mod preflight;
 mod profiles;
@@ -115,6 +116,7 @@ use media_routing::{
     MediaCandidate, MediaDownloadOptions, decide_media_route, media_candidates,
     retryable_media_transport_error, unwrap_media_url,
 };
+use network_policy::{metered_now, set_metered_pause, start_metered_watch};
 use once_cell::sync::OnceCell;
 use pending::{pending, remove_pending, take_pending, update_pending};
 use profiles::DownloadProfile;
@@ -172,9 +174,6 @@ static ASK_BEFORE: AtomicBool = AtomicBool::new(true);
 static ORGANIZE: AtomicBool = AtomicBool::new(true);
 /// Power off the machine once every download has finished.
 static SHUTDOWN_WHEN_DONE: AtomicBool = AtomicBool::new(false);
-/// Auto-pause downloads while on a metered connection (hotspot etc.).
-static METERED_PAUSE: AtomicBool = AtomicBool::new(true);
-static PAUSED_BY_METER: AtomicBool = AtomicBool::new(false);
 /// Keep the machine awake (inhibit sleep) while anything is downloading.
 static POWER_BLOCK: AtomicBool = AtomicBool::new(true);
 /// Tray "Speed limit" toggle state + the limit it applies.
@@ -3903,11 +3902,6 @@ fn set_confirm_downloads(enable: bool) {
 }
 
 #[tauri::command]
-fn set_metered_pause(enable: bool) {
-    METERED_PAUSE.store(enable, Ordering::Relaxed);
-}
-
-#[tauri::command]
 fn set_power_block(enable: bool) {
     POWER_BLOCK.store(enable, Ordering::Relaxed);
 }
@@ -4306,73 +4300,6 @@ fn offer_clipboard_download(url: String) {
             });
         });
     }
-}
-
-/// True when NetworkManager says the active connection is (probably) metered.
-fn metered_now() -> Option<bool> {
-    let out = Command::new("busctl")
-        .args([
-            "get-property",
-            "org.freedesktop.NetworkManager",
-            "/org/freedesktop/NetworkManager",
-            "org.freedesktop.NetworkManager",
-            "Metered",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout);
-    let v = s.trim().rsplit(' ').next()?.parse::<u32>().ok()?;
-    Some(v == 1 || v == 3) // yes | guess-yes (same reading GNOME uses)
-}
-
-/// Pause everything while on a metered connection; resume when it clears.
-fn start_metered_watch() {
-    std::thread::spawn(|| {
-        loop {
-            std::thread::sleep(Duration::from_secs(15));
-            if !METERED_PAUSE.load(Ordering::Relaxed) {
-                if PAUSED_BY_METER.swap(false, Ordering::Relaxed)
-                    && let Some(c) = ARIA2.get()
-                {
-                    let _ = tauri::async_runtime::block_on(c.unpause_all());
-                }
-                continue;
-            }
-            let Some(metered) = metered_now() else {
-                continue;
-            };
-            let was = PAUSED_BY_METER.load(Ordering::Relaxed);
-            if metered && !was {
-                if let Some(c) = ARIA2.get() {
-                    let active = tauri::async_runtime::block_on(c.global_stat())
-                        .ok()
-                        .and_then(|s| {
-                            s.get("numActive")
-                                .and_then(|v| v.as_str())
-                                .and_then(|x| x.parse::<u64>().ok())
-                        })
-                        .unwrap_or(0);
-                    if active > 0 {
-                        let _ = tauri::async_runtime::block_on(c.pause_all());
-                        PAUSED_BY_METER.store(true, Ordering::Relaxed);
-                        notify(
-                            "⏸ Paused — metered connection",
-                            "Downloads resume automatically off the metered network.",
-                        );
-                    }
-                }
-            } else if !metered && was {
-                if let Some(c) = ARIA2.get() {
-                    let _ = tauri::async_runtime::block_on(c.unpause_all());
-                }
-                PAUSED_BY_METER.store(false, Ordering::Relaxed);
-                notify("▶ Resumed", "Connection is no longer metered.");
-            }
-        }
-    });
 }
 
 /// Live telemetry loop: tray tooltip (speed + count), dock/launcher progress via
@@ -5100,7 +5027,7 @@ pub fn run() {
                 });
             }
             start_clipboard_watch(offer_clipboard_download);
-            start_metered_watch();
+            start_metered_watch(notify);
             start_telemetry();
             start_subscription_poller();
             start_app_update_check();
