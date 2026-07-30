@@ -5329,6 +5329,247 @@ fn handle_bridge_add(value: &Value) -> bool {
     ok
 }
 
+struct BridgeReply {
+    body: String,
+    status: u16,
+    json_content_type: bool,
+}
+
+impl BridgeReply {
+    fn json(value: Value) -> Self {
+        Self {
+            body: value.to_string(),
+            status: 200,
+            json_content_type: true,
+        }
+    }
+
+    fn json_text(body: String) -> Self {
+        Self {
+            body,
+            status: 200,
+            json_content_type: true,
+        }
+    }
+
+    fn plain(body: &'static str) -> Self {
+        Self {
+            body: body.into(),
+            status: 200,
+            json_content_type: false,
+        }
+    }
+
+    fn with_status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+}
+
+fn respond_bridge(request: tiny_http::Request, reply: BridgeReply) {
+    let cors =
+        tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
+    let mut response = tiny_http::Response::from_string(reply.body)
+        .with_status_code(reply.status)
+        .with_header(cors);
+    if reply.json_content_type {
+        let content_type =
+            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+        response = response.with_header(content_type);
+    }
+    let _ = request.respond(response);
+}
+
+fn handle_bridge_get(path: &str) -> Option<BridgeReply> {
+    match path {
+        "/rules" => Some(BridgeReply::json_text(
+            rules()
+                .lock()
+                .map(|rules| rules.to_string())
+                .unwrap_or_else(|_| "{}".into()),
+        )),
+        "/list" => Some(BridgeReply::json(remote_list_json())),
+        "/takeover/diagnostics" => {
+            let events = takeover_diagnostics()
+                .lock()
+                .map(|events| events.iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            Some(BridgeReply::json(json!({ "events": events })))
+        }
+        _ => None,
+    }
+}
+
+fn known_bridge_post(path: &str) -> bool {
+    matches!(
+        path,
+        "/rules"
+            | "/grab"
+            | "/formats"
+            | "/action"
+            | "/add"
+            | "/takeover"
+            | "/takeover/status"
+            | "/takeover/cancel"
+            | "/takeover/event"
+    )
+}
+
+fn bridge_request_url(value: &Value) -> String {
+    value
+        .get("url")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .get("uris")
+                .and_then(Value::as_array)
+                .and_then(|uris| uris.first())
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_string()
+}
+
+fn handle_bridge_rules(value: &Value) -> BridgeReply {
+    if let Some(enabled) = value.get("enabled").and_then(Value::as_bool)
+        && let Ok(mut current) = rules().lock()
+    {
+        current["enabled"] = json!(enabled);
+    }
+    if let Some(enabled) = value.get("authenticatedTakeover").and_then(Value::as_bool)
+        && let Ok(mut current) = rules().lock()
+    {
+        current["authenticatedTakeover"] = json!(enabled);
+    }
+    save_rules();
+    BridgeReply::json_text(
+        rules()
+            .lock()
+            .map(|rules| rules.to_string())
+            .unwrap_or_else(|_| "{}".into()),
+    )
+}
+
+fn handle_bridge_grab(value: &Value) -> BridgeReply {
+    let url = bridge_request_url(value);
+    if !url.is_empty() {
+        if let Ok(mut request) = grab_request().lock() {
+            *request = Some(url);
+        }
+        focus_main();
+    }
+    BridgeReply::plain("{\"ok\":true}")
+}
+
+fn handle_bridge_formats(value: &Value) -> BridgeReply {
+    let url = bridge_request_url(value);
+    let options = value.get("options").cloned().unwrap_or(json!({}));
+    let referer = options
+        .get("referer")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| {
+            value
+                .get("referer")
+                .and_then(Value::as_str)
+                .map(String::from)
+        });
+    let cookies = options
+        .get("cookies")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| {
+            value
+                .get("cookies")
+                .and_then(Value::as_str)
+                .map(String::from)
+        });
+    let output = match fetch_formats(url, referer, cookies) {
+        Ok(formats) => formats.to_string(),
+        Err(error) => json!({ "error": error }).to_string(),
+    };
+    BridgeReply::json_text(output)
+}
+
+fn handle_bridge_local(value: &Value) -> BridgeReply {
+    let path = value
+        .get("paths")
+        .and_then(Value::as_array)
+        .and_then(|paths| paths.first())
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let source_url = value.get("sourceUrl").and_then(Value::as_str).unwrap_or("");
+    let result = if ASK_BEFORE.load(Ordering::Relaxed) {
+        queue_browser_file(path, source_url)
+    } else {
+        import_browser_file(path, source_url, None, None)
+    };
+    BridgeReply::json(match result {
+        Ok(gid) => json!({ "ok": true, "gid": gid }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    })
+}
+
+fn handle_bridge_media(value: &Value) -> BridgeReply {
+    BridgeReply::json(match handle_media_bridge(value) {
+        Ok(_) => json!({ "ok": true }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    })
+}
+
+fn handle_bridge_post(path: &str, value: Value) -> BridgeReply {
+    match path {
+        "/takeover/event" => {
+            record_takeover_diagnostic(&value);
+            BridgeReply::json(json!({ "ok": true }))
+        }
+        "/takeover/status" => {
+            let claim_id = value.get("claimId").and_then(Value::as_str).unwrap_or("");
+            BridgeReply::json(takeover_claim_status(claim_id))
+        }
+        "/takeover/cancel" => {
+            let claim_id = value.get("claimId").and_then(Value::as_str).unwrap_or("");
+            BridgeReply::json(tauri::async_runtime::block_on(cancel_takeover_claim(
+                claim_id,
+            )))
+        }
+        "/takeover" => {
+            BridgeReply::json(tauri::async_runtime::block_on(handle_takeover_claim(value)))
+        }
+        "/action" => {
+            let action = value.get("action").and_then(Value::as_str).unwrap_or("");
+            let gid = value
+                .get("gid")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            match tauri::async_runtime::block_on(run_bridge_action(action, gid)) {
+                Ok(()) => BridgeReply::json(json!({ "ok": true })),
+                Err(error) => {
+                    BridgeReply::json(json!({ "ok": false, "error": error })).with_status(400)
+                }
+            }
+        }
+        "/rules" => handle_bridge_rules(&value),
+        "/grab" => handle_bridge_grab(&value),
+        "/formats" => handle_bridge_formats(&value),
+        "/add" if value.get("kind").and_then(Value::as_str) == Some("local") => {
+            handle_bridge_local(&value)
+        }
+        "/add" if value.get("kind").and_then(Value::as_str) == Some("media") => {
+            handle_bridge_media(&value)
+        }
+        "/add" => {
+            if handle_bridge_add(&value) {
+                BridgeReply::plain("{\"ok\":true}")
+            } else {
+                BridgeReply::plain("{\"ok\":false}")
+            }
+        }
+        _ => BridgeReply::plain("{\"ok\":false,\"error\":\"not found\"}").with_status(404),
+    }
+}
+
 fn handle_bridge_request(mut req: tiny_http::Request) {
     // Local-security gate: a web page must not be able to drive the bridge.
     // Browser fetches carry an Origin header — allow extension origins and
@@ -5414,60 +5655,13 @@ fn handle_bridge_request(mut req: tiny_http::Request) {
         return;
     }
     LAST_BRIDGE_PING.store(now_ms() as u64, Ordering::Relaxed);
-    // GET /rules -> interception rules the browser extension applies.
-    if path == "/rules" && req.method() == &tiny_http::Method::Get {
-        let out = rules()
-            .lock()
-            .map(|r| r.to_string())
-            .unwrap_or_else(|_| "{}".into());
-        let json_ct =
-            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-        let _ = req.respond(
-            tiny_http::Response::from_string(out)
-                .with_header(cors)
-                .with_header(json_ct),
-        );
+    if req.method() == &tiny_http::Method::Get
+        && let Some(reply) = handle_bridge_get(&path)
+    {
+        respond_bridge(req, reply);
         return;
     }
-    // GET /list -> current downloads (extension popup; localhost bridge only).
-    if path == "/list" && req.method() == &tiny_http::Method::Get {
-        let out = remote_list_json().to_string();
-        let json_ct =
-            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-        let _ = req.respond(
-            tiny_http::Response::from_string(out)
-                .with_header(cors)
-                .with_header(json_ct),
-        );
-        return;
-    }
-    if path == "/takeover/diagnostics" && req.method() == &tiny_http::Method::Get {
-        let events = takeover_diagnostics()
-            .lock()
-            .map(|events| events.iter().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        let out = json!({ "events": events }).to_string();
-        let json_ct =
-            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-        let _ = req.respond(
-            tiny_http::Response::from_string(out)
-                .with_header(cors)
-                .with_header(json_ct),
-        );
-        return;
-    }
-    let known_post = matches!(
-        path.as_str(),
-        "/rules"
-            | "/grab"
-            | "/formats"
-            | "/action"
-            | "/add"
-            | "/takeover"
-            | "/takeover/status"
-            | "/takeover/cancel"
-            | "/takeover/event"
-    ) && req.method() == &tiny_http::Method::Post;
+    let known_post = req.method() == &tiny_http::Method::Post && known_bridge_post(&path);
     if !known_post {
         let _ = req.respond(
             tiny_http::Response::from_string("{\"ok\":false,\"error\":\"not found\"}")
@@ -5506,209 +5700,7 @@ fn handle_bridge_request(mut req: tiny_http::Request) {
         return;
     }
     let v: Value = serde_json::from_str(&body).unwrap_or(json!({}));
-    let json_ct =
-        tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-
-    if path == "/takeover/event" && req.method() == &tiny_http::Method::Post {
-        record_takeover_diagnostic(&v);
-        let _ = req.respond(
-            tiny_http::Response::from_string("{\"ok\":true}")
-                .with_header(cors)
-                .with_header(json_ct),
-        );
-        return;
-    }
-
-    if path == "/takeover/status" && req.method() == &tiny_http::Method::Post {
-        let claim_id = v.get("claimId").and_then(Value::as_str).unwrap_or("");
-        let response = takeover_claim_status(claim_id);
-        let _ = req.respond(
-            tiny_http::Response::from_string(response.to_string())
-                .with_header(cors)
-                .with_header(json_ct),
-        );
-        return;
-    }
-
-    if path == "/takeover/cancel" && req.method() == &tiny_http::Method::Post {
-        let claim_id = v.get("claimId").and_then(Value::as_str).unwrap_or("");
-        let response = tauri::async_runtime::block_on(cancel_takeover_claim(claim_id));
-        let _ = req.respond(
-            tiny_http::Response::from_string(response.to_string())
-                .with_header(cors)
-                .with_header(json_ct),
-        );
-        return;
-    }
-
-    if path == "/takeover" && req.method() == &tiny_http::Method::Post {
-        let response = tauri::async_runtime::block_on(handle_takeover_claim(v));
-        let _ = req.respond(
-            tiny_http::Response::from_string(response.to_string())
-                .with_header(cors)
-                .with_header(json_ct),
-        );
-        return;
-    }
-
-    if path == "/action" && req.method() == &tiny_http::Method::Post {
-        let action = v.get("action").and_then(Value::as_str).unwrap_or("");
-        let gid = v
-            .get("gid")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let result = tauri::async_runtime::block_on(run_bridge_action(action, gid));
-        let (status, response) = match result {
-            Ok(()) => (200, json!({ "ok": true })),
-            Err(error) => (400, json!({ "ok": false, "error": error })),
-        };
-        let _ = req.respond(
-            tiny_http::Response::from_string(response.to_string())
-                .with_status_code(status)
-                .with_header(cors)
-                .with_header(json_ct),
-        );
-        return;
-    }
-
-    // POST /rules { enabled } -> keep the extension's quick toggle and the
-    // in-app Browser interception setting on one persisted source of truth.
-    if path == "/rules" && req.method() == &tiny_http::Method::Post {
-        if let Some(enabled) = v.get("enabled").and_then(|value| value.as_bool())
-            && let Ok(mut current) = rules().lock()
-        {
-            current["enabled"] = json!(enabled);
-        }
-        if let Some(enabled) = v
-            .get("authenticatedTakeover")
-            .and_then(|value| value.as_bool())
-            && let Ok(mut current) = rules().lock()
-        {
-            current["authenticatedTakeover"] = json!(enabled);
-        }
-        save_rules();
-        let out = rules()
-            .lock()
-            .map(|r| r.to_string())
-            .unwrap_or_else(|_| "{}".into());
-        let _ = req.respond(
-            tiny_http::Response::from_string(out)
-                .with_header(cors)
-                .with_header(json_ct),
-        );
-        return;
-    }
-
-    // POST /grab { url } -> open the Site Grabber in the app for this page.
-    if path == "/grab" && req.method() == &tiny_http::Method::Post {
-        let g = v
-            .get("url")
-            .and_then(|u| u.as_str())
-            .or_else(|| {
-                v.get("uris")
-                    .and_then(|a| a.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|x| x.as_str())
-            })
-            .unwrap_or("")
-            .to_string();
-        if !g.is_empty() {
-            if let Ok(mut gr) = grab_request().lock() {
-                *gr = Some(g);
-            }
-            focus_main();
-        }
-        let _ = req.respond(tiny_http::Response::from_string("{\"ok\":true}").with_header(cors));
-        return;
-    }
-    // POST /formats { url, referer?, cookies? } -> real per-video quality list.
-    if path == "/formats" && req.method() == &tiny_http::Method::Post {
-        let url0 = v
-            .get("url")
-            .and_then(|u| u.as_str())
-            .or_else(|| {
-                v.get("uris")
-                    .and_then(|a| a.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|x| x.as_str())
-            })
-            .unwrap_or("")
-            .to_string();
-        let opts = v.get("options").cloned().unwrap_or(json!({}));
-        let referer = opts
-            .get("referer")
-            .and_then(|r| r.as_str())
-            .map(String::from)
-            .or_else(|| v.get("referer").and_then(|r| r.as_str()).map(String::from));
-        let cookies = opts
-            .get("cookies")
-            .and_then(|r| r.as_str())
-            .map(String::from)
-            .or_else(|| v.get("cookies").and_then(|r| r.as_str()).map(String::from));
-        let out = match fetch_formats(url0, referer, cookies) {
-            Ok(val) => val.to_string(),
-            Err(e) => json!({ "error": e }).to_string(),
-        };
-        let _ = req.respond(
-            tiny_http::Response::from_string(out)
-                .with_header(cors)
-                .with_header(json_ct),
-        );
-        return;
-    }
-
-    if v.get("kind").and_then(|kind| kind.as_str()) == Some("local") {
-        let path = v
-            .get("paths")
-            .and_then(|paths| paths.as_array())
-            .and_then(|paths| paths.first())
-            .and_then(|path| path.as_str())
-            .unwrap_or("");
-        let source_url = v
-            .get("sourceUrl")
-            .and_then(|url| url.as_str())
-            .unwrap_or("");
-        let result = if ASK_BEFORE.load(Ordering::Relaxed) {
-            queue_browser_file(path, source_url)
-        } else {
-            import_browser_file(path, source_url, None, None)
-        };
-        let out = match result {
-            Ok(gid) => json!({ "ok": true, "gid": gid }),
-            Err(error) => json!({ "ok": false, "error": error }),
-        };
-        let _ = req.respond(
-            tiny_http::Response::from_string(out.to_string())
-                .with_header(cors)
-                .with_header(json_ct),
-        );
-        return;
-    }
-
-    if v.get("kind").and_then(|k| k.as_str()) == Some("media") {
-        let result = handle_media_bridge(&v);
-        let out = match result {
-            Ok(_) => json!({ "ok": true }),
-            Err(error) => json!({ "ok": false, "error": error }),
-        };
-        let _ = req.respond(
-            tiny_http::Response::from_string(out.to_string())
-                .with_header(cors)
-                .with_header(json_ct),
-        );
-        return;
-    }
-
-    let ok = handle_bridge_add(&v);
-    let _ = req.respond(
-        tiny_http::Response::from_string(if ok {
-            "{\"ok\":true}"
-        } else {
-            "{\"ok\":false}"
-        })
-        .with_header(cors),
-    );
+    respond_bridge(req, handle_bridge_post(&path, v));
 }
 
 /// Local HTTP bridge so browser extensions can POST downloads to DownMan.
