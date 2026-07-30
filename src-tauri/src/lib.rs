@@ -1,6 +1,7 @@
 mod archive;
 mod aria2;
 mod autostart;
+mod browser_import;
 mod browser_rules;
 mod collections;
 mod download_categories;
@@ -26,6 +27,12 @@ use aria2::{Aria2, Snapshot};
 use autostart::{autostart_enabled, autostart_file, repair_autostart_entry, set_autostart};
 #[cfg(test)]
 use autostart::{autostart_entry, desktop_exec_arg, repair_autostart_entry_at};
+#[cfg(test)]
+use browser_import::browser_import_path_allowed;
+use browser_import::{
+    browser_import_source, file_looks_html, import_browser_file as move_browser_file,
+    validate_browser_file_content,
+};
 #[cfg(test)]
 use browser_rules::default_rules;
 use browser_rules::{get_rules, load_rules, rules, save_rules, set_rules};
@@ -1190,20 +1197,6 @@ fn redl_target() -> &'static Mutex<HashMap<String, (String, String)>> {
 
 /// True if the file begins like an HTML document — an expired/auth-gated link
 /// (e.g. a Gmail attachment) often returns a login/error web page, not the file.
-fn file_looks_html(path: &str) -> bool {
-    use std::io::Read;
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut buf = [0u8; 512];
-    let n = f.read(&mut buf).unwrap_or(0);
-    let head = String::from_utf8_lossy(&buf[..n])
-        .trim_start()
-        .to_lowercase();
-    head.starts_with("<!doctype html") || head.starts_with("<html") || head.starts_with("<head")
-}
-
 /// Finish a re-download: validate the freshly-downloaded temp file, then either
 /// replace the original (success) or discard the temp and flag failure — the
 /// original is never touched until we have a good file.
@@ -1519,40 +1512,6 @@ fn media_candidates(value: &Value) -> Result<Vec<MediaCandidate>, String> {
     }
 }
 
-fn browser_import_path_allowed(source: &std::path::Path, downloads: &std::path::Path) -> bool {
-    source != downloads && source.starts_with(downloads)
-}
-
-fn browser_import_source(path: &str) -> Result<std::path::PathBuf, String> {
-    let source = std::fs::canonicalize(path)
-        .map_err(|_| "browser file is no longer available".to_string())?;
-    let downloads =
-        dirs::download_dir().ok_or_else(|| "Downloads folder is unavailable".to_string())?;
-    let downloads = std::fs::canonicalize(downloads)
-        .map_err(|_| "Downloads folder is unavailable".to_string())?;
-    if !browser_import_path_allowed(&source, &downloads) || !source.is_file() {
-        return Err("browser file must be a regular file inside Downloads".into());
-    }
-    Ok(source)
-}
-
-fn validate_browser_file_content(source: &std::path::Path, name: &str) -> Result<(), String> {
-    let extension = std::path::Path::new(name)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    if !matches!(extension.as_str(), "html" | "htm")
-        && file_looks_html(&source.display().to_string())
-    {
-        return Err(
-            "The browser received a sign-in web page instead of the requested file. Sign in again and start a fresh download."
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 fn queue_browser_file(path: &str, source_url: &str) -> Result<String, String> {
     let source = browser_import_source(path)?;
     let name = source
@@ -1599,78 +1558,22 @@ fn import_browser_file(
     requested_dir: Option<&str>,
     requested_name: Option<&str>,
 ) -> Result<String, String> {
-    let source = browser_import_source(path)?;
-    let original_name = source
-        .file_name()
-        .and_then(|value| value.to_str())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "browser file has no usable name".to_string())?
-        .to_string();
-    validate_browser_file_content(&source, &original_name)?;
-    let name = match requested_name
+    let use_organization = requested_dir
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    {
-        Some(value) => std::path::Path::new(value)
-            .file_name()
-            .and_then(|part| part.to_str())
-            .filter(|part| !part.is_empty())
-            .ok_or_else(|| "browser file has no usable name".to_string())?
-            .to_string(),
-        None => original_name,
-    };
-    let destination_dir = requested_dir
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            if ORGANIZE.load(Ordering::Relaxed) {
-                category_of(&name).1
-            } else {
-                download_dir()
-            }
-        });
-    std::fs::create_dir_all(&destination_dir)
-        .map_err(|error| format!("could not create destination folder: {error}"))?;
-    let output_name = unique_out(&destination_dir, &name);
-    let destination = destination_dir.join(&output_name);
-    if source != destination && std::fs::rename(&source, &destination).is_err() {
-        std::fs::copy(&source, &destination)
-            .map_err(|error| format!("could not import browser file: {error}"))?;
-        std::fs::remove_file(&source)
-            .map_err(|error| format!("could not remove browser copy: {error}"))?;
-    }
-    let size = std::fs::metadata(&destination)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
-    let now = now_ms() as u64;
-    let gid = format!("local-{now}");
-    let source_uri = if source_url.starts_with("http://") || source_url.starts_with("https://") {
-        source_url.to_string()
-    } else {
-        String::new()
-    };
-    record_history(json!({
-        "gid": gid,
-        "status": "complete",
-        "addedAt": now,
-        "completedAt": now,
-        "totalLength": size.to_string(),
-        "completedLength": size.to_string(),
-        "downloadSpeed": "0",
-        "uploadSpeed": "0",
-        "connections": "0",
-        "dir": destination_dir.display().to_string(),
-        "files": [{
-            "path": destination.display().to_string(),
-            "length": size.to_string(),
-            "uris": if source_uri.is_empty() { json!([]) } else { json!([{ "uri": source_uri }]) }
-        }],
-        "dmKind": "browser-local"
-    }));
-    unreserve(&destination.display().to_string());
-    notify("✓ Imported browser download", &output_name);
-    Ok(gid)
+        .is_none()
+        && ORGANIZE.load(Ordering::Relaxed);
+    let imported = move_browser_file(
+        path,
+        source_url,
+        requested_dir,
+        requested_name,
+        use_organization,
+    )?;
+    record_history(imported.history_record);
+    unreserve(&imported.destination.display().to_string());
+    notify("✓ Imported browser download", &imported.output_name);
+    Ok(imported.gid)
 }
 
 fn site_jobs() -> &'static Mutex<Vec<Value>> {
