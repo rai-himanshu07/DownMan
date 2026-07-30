@@ -7,6 +7,7 @@ mod browser_rules;
 mod browser_takeover;
 mod clipboard;
 mod collections;
+mod completion_actions;
 mod completion_watcher;
 mod download_categories;
 mod download_files;
@@ -72,6 +73,9 @@ use browser_takeover::{
     takeover_claim_status, takeover_claims, takeover_diagnostics,
 };
 use clipboard::{set_clipboard_watch, start_clipboard_watch};
+use completion_actions::{
+    load_on_complete, set_download_on_complete, set_on_complete, verify_checksum,
+};
 use completion_watcher::WatcherRuntime;
 #[cfg(test)]
 use download_categories::{category_auto_capture_additions, default_categories};
@@ -350,51 +354,6 @@ async fn import_urls(urls: Vec<String>, options: Value) -> Result<Value, String>
     Ok(json!({ "added": added, "skipped": skipped, "failed": failed }))
 }
 
-// ---- Run an action when a download finishes (none | reveal | open | run) ----
-static ON_COMPLETE: OnceCell<Mutex<(String, String)>> = OnceCell::new();
-fn on_complete() -> &'static Mutex<(String, String)> {
-    ON_COMPLETE.get_or_init(|| Mutex::new(("none".to_string(), String::new())))
-}
-fn on_complete_file() -> std::path::PathBuf {
-    state_dir().join(".downman-oncomplete.json")
-}
-fn load_on_complete() {
-    if let Ok(s) = std::fs::read_to_string(on_complete_file())
-        && let Ok(v) = serde_json::from_str::<Value>(&s)
-    {
-        let action = v
-            .get("action")
-            .and_then(|a| a.as_str())
-            .unwrap_or("none")
-            .to_string();
-        let command = v
-            .get("command")
-            .and_then(|c| c.as_str())
-            .unwrap_or("")
-            .to_string();
-        if let Ok(mut g) = on_complete().lock() {
-            *g = (action, command);
-        }
-    }
-}
-
-#[tauri::command]
-fn set_on_complete(action: String, command: String) -> Result<(), String> {
-    if let Ok(mut g) = on_complete().lock() {
-        *g = (action.clone(), command.clone());
-    }
-    let _ = std::fs::write(
-        on_complete_file(),
-        json!({ "action": action, "command": command }).to_string(),
-    );
-    Ok(())
-}
-
-static DL_ON_COMPLETE: OnceCell<Mutex<HashMap<String, (String, String)>>> = OnceCell::new();
-fn dl_on_complete() -> &'static Mutex<HashMap<String, (String, String)>> {
-    DL_ON_COMPLETE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 // ---- Per-download persistent metadata (checksum + on-complete) ----
 // Stored in .downman-dlmeta.json as { gid: { "checksum": "sha256=...",
 // "verify": "ok"|"fail"|"pending"|"", "oncomplete_action": "...", "oncomplete_cmd": "..." } }
@@ -602,148 +561,21 @@ async fn job_policy_clear(gid: String) -> Result<DlMeta, String> {
     Ok(get_dl_meta(gid))
 }
 
-/// Set a one-shot on-complete action for a single download (overrides the global default).
-#[tauri::command]
-fn set_download_on_complete(gid: String, action: String, command: String) -> Result<(), String> {
-    // Keep the old in-memory map for backward compat, AND persist in DL_META.
-    if let Ok(mut m) = dl_on_complete().lock() {
-        if action.is_empty() || action == "default" {
-            m.remove(&gid);
-        } else {
-            m.insert(gid.clone(), (action.clone(), command.clone()));
-        }
-    }
-    if let Ok(mut m) = dl_meta().lock() {
-        let e = m.entry(gid).or_default();
-        e.oncomplete_action = if action == "default" {
-            String::new()
-        } else {
-            action
-        };
-        e.oncomplete_cmd = command;
-    }
-    save_dl_meta();
-    Ok(())
-}
-
-/// Core checksum logic — used both by the Tauri command and auto-verify on completion.
-fn verify_checksum_inner(path: &str, expected: &str) -> Result<bool, String> {
-    let exp = expected.trim().to_lowercase();
-    let (algo, hash) = match exp.split_once('=') {
-        Some((a, h)) => (Some(a.replace('-', "")), h.trim().to_string()),
-        None => (None, exp),
-    };
-    let tool = match (algo.as_deref(), hash.len()) {
-        (Some("md5"), _) | (None, 32) => "md5sum",
-        (Some("sha1"), _) | (None, 40) => "sha1sum",
-        (Some("sha256"), _) | (None, 64) => "sha256sum",
-        (Some("sha512"), _) | (None, 128) => "sha512sum",
-        _ => {
-            return Err(
-                "Unrecognized checksum (expect md5/sha1/sha256/sha512, or an algo= prefix)".into(),
-            );
-        }
-    };
-    let out = Command::new(tool)
-        .arg(path)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err("Could not read the file to hash it.".into());
-    }
-    let computed = String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
-    Ok(!hash.is_empty() && computed == hash)
-}
-
-/// Verify a file against an expected checksum (auto-detects md5/sha1/sha256/sha512
-/// by length or an "algo=" prefix) using the system *sum tools.
-#[tauri::command]
-fn verify_checksum(path: String, expected: String) -> Result<bool, String> {
-    verify_checksum_inner(&path, &expected)
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 fn run_on_complete(gid: &str, path: &str, name: &str) {
-    if path.is_empty() || !std::path::Path::new(path).is_absolute() {
-        return;
+    completion_actions::run_on_complete(gid, path, name, notify, reveal_completed, open_completed);
+}
+
+fn reveal_completed(path: &str) {
+    if let Some(app) = APP.get() {
+        use tauri_plugin_opener::OpenerExt;
+        let _ = app.opener().reveal_item_in_dir(path);
     }
-    // Auto-verify checksum from persisted metadata, update result, notify.
-    let expected_cs = dl_meta().lock().ok().and_then(|m| {
-        let cs = m.get(gid)?.checksum.clone();
-        if cs.is_empty() { None } else { Some(cs) }
-    });
-    if let Some(exp) = expected_cs {
-        // Run synchronously in the watcher thread — file is already fully written.
-        let ok = verify_checksum_inner(path, &exp).unwrap_or(false);
-        if let Ok(mut m) = dl_meta().lock()
-            && let Some(e) = m.get_mut(gid)
-        {
-            e.verify = if ok { "ok".into() } else { "fail".into() };
-        }
-        save_dl_meta();
-        if ok {
-            notify(
-                &format!("✓ Checksum verified: {name}"),
-                "The file is intact.",
-            );
-        } else {
-            notify(
-                &format!("✗ Checksum mismatch: {name}"),
-                "The file may be corrupt.",
-            );
-        }
-    }
-    // Resolve action: persisted DL_META → in-memory DL_ON_COMPLETE → global default.
-    let per_meta = dl_meta().lock().ok().and_then(|mut m| {
-        let e = m.get_mut(gid)?;
-        if e.oncomplete_action.is_empty() {
-            return None;
-        }
-        Some((
-            std::mem::take(&mut e.oncomplete_action),
-            std::mem::take(&mut e.oncomplete_cmd),
-        ))
-    });
-    let per_mem = dl_on_complete().lock().ok().and_then(|mut m| m.remove(gid));
-    let (action, command) = per_meta.or(per_mem).unwrap_or_else(|| {
-        on_complete()
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or(("none".to_string(), String::new()))
-    });
-    match action.as_str() {
-        "reveal" => {
-            if let Some(app) = APP.get() {
-                use tauri_plugin_opener::OpenerExt;
-                let _ = app.opener().reveal_item_in_dir(path);
-            }
-        }
-        "open" => {
-            if let Some(app) = APP.get() {
-                use tauri_plugin_opener::OpenerExt;
-                let _ = app.opener().open_path(path.to_string(), None::<&str>);
-            }
-        }
-        "run" => {
-            let cmd = command.trim();
-            if cmd.is_empty() {
-                return;
-            }
-            let full = cmd
-                .replace("{path}", &shell_quote(path))
-                .replace("{name}", &shell_quote(name));
-            let mut command = Command::new("sh");
-            command.arg("-c").arg(full);
-            spawn_reaped(command);
-        }
-        _ => {}
+}
+
+fn open_completed(path: &str) {
+    if let Some(app) = APP.get() {
+        use tauri_plugin_opener::OpenerExt;
+        let _ = app.opener().open_path(path.to_string(), None::<&str>);
     }
 }
 
@@ -1350,17 +1182,6 @@ fn terminate_owned_process_groups() {
         }
     }
     release_inhibitor();
-}
-
-fn spawn_reaped(mut command: Command) {
-    match command.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(error) => eprintln!("DownMan helper process: {error}"),
-    }
 }
 
 fn stop_engine(app: &tauri::AppHandle) {
