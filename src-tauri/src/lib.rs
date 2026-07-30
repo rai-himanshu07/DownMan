@@ -75,8 +75,8 @@ use download_meta::{
 #[cfg(test)]
 use download_queues::normalize_queue_memberships;
 use download_queues::{
-    assign_queue, default_queues, get_queues, load_qmember, load_queues, qhadactive, qmember,
-    queue_ids, queues, save_qmember, set_queue_running, set_queues,
+    assign_profile_queue, assign_queue, default_queues, get_queues, load_qmember, load_queues,
+    qhadactive, qmember, queue_ids, queues, set_queue_running, set_queues, transfer_queue_url,
 };
 #[cfg(test)]
 use file_naming::{
@@ -889,43 +889,6 @@ fn profile_from_value(value: Option<&Value>) -> Result<DownloadProfile, String> 
         Some(value) if !value.is_null() => serde_json::from_value(value.clone())
             .map_err(|error| format!("invalid download profile snapshot: {error}")),
         _ => resolve_download_profile(None),
-    }
-}
-
-fn assign_profile_queue(url: &str, profile: &DownloadProfile) {
-    if url.is_empty() {
-        return;
-    }
-    let queue = queues()
-        .lock()
-        .ok()
-        .map(|data| queue_ids(&data))
-        .filter(|ids| ids.contains(&profile.queue_id))
-        .map(|_| profile.queue_id.as_str())
-        .unwrap_or("main");
-    if let Ok(mut memberships) = qmember().lock()
-        && let Value::Object(map) = &mut *memberships
-    {
-        map.insert(url.to_string(), json!(queue));
-        drop(memberships);
-        save_qmember();
-    }
-}
-
-fn transfer_queue_url(old_url: &str, new_url: &str) {
-    if old_url == new_url || old_url.is_empty() || new_url.is_empty() {
-        return;
-    }
-    let mut changed = false;
-    if let Ok(mut memberships) = qmember().lock()
-        && let Value::Object(map) = &mut *memberships
-        && let Some(queue) = map.remove(old_url)
-    {
-        map.insert(new_url.to_string(), queue);
-        changed = true;
-    }
-    if changed {
-        save_qmember();
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::{gate_queues, settings::state_dir};
+use crate::{gate_queues, profiles::DownloadProfile, settings::state_dir};
 use once_cell::sync::OnceCell;
 use serde_json::{Value, json};
 use std::{
@@ -66,6 +66,43 @@ pub(crate) fn save_qmember() {
 
 pub(crate) fn qhadactive() -> &'static Mutex<HashMap<String, bool>> {
     QHADACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn assign_profile_queue(url: &str, profile: &DownloadProfile) {
+    if url.is_empty() {
+        return;
+    }
+    let queue = queues()
+        .lock()
+        .ok()
+        .map(|data| queue_ids(&data))
+        .filter(|ids| ids.contains(&profile.queue_id))
+        .map(|_| profile.queue_id.as_str())
+        .unwrap_or("main");
+    if let Ok(mut memberships) = qmember().lock()
+        && let Value::Object(map) = &mut *memberships
+    {
+        map.insert(url.to_string(), json!(queue));
+        drop(memberships);
+        save_qmember();
+    }
+}
+
+pub(crate) fn transfer_queue_url(old_url: &str, new_url: &str) {
+    if old_url == new_url || old_url.is_empty() || new_url.is_empty() {
+        return;
+    }
+    let mut changed = false;
+    if let Ok(mut memberships) = qmember().lock()
+        && let Value::Object(map) = &mut *memberships
+        && let Some(queue) = map.remove(old_url)
+    {
+        map.insert(new_url.to_string(), queue);
+        changed = true;
+    }
+    if changed {
+        save_qmember();
+    }
 }
 
 #[tauri::command]
