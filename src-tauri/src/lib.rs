@@ -22,6 +22,7 @@ mod pending;
 mod preflight;
 mod profiles;
 mod queue_runtime;
+mod redownload;
 mod remote;
 mod routing;
 mod runtime_monitor;
@@ -52,8 +53,7 @@ use browser_bridge::{load_or_create_bridge_token, pairing_is_open, token_matches
 #[cfg(test)]
 use browser_import::browser_import_path_allowed;
 use browser_import::{
-    browser_import_source, file_looks_html, import_browser_file as move_browser_file,
-    validate_browser_file_content,
+    browser_import_source, import_browser_file as move_browser_file, validate_browser_file_content,
 };
 #[cfg(test)]
 use browser_rules::default_rules;
@@ -757,56 +757,6 @@ fn verify_checksum(path: String, expected: String) -> Result<bool, String> {
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// Fire the on-complete action for a finished file — a per-download override if
-/// one was set (in DL_META or the legacy in-memory map), otherwise the global default.
-/// Re-download bookkeeping: a re-download writes to a temp sibling and only
-/// replaces the original after it validates, so a failed/expired link never
-/// destroys the existing file.
-static REDL_TARGET: OnceCell<Mutex<HashMap<String, (String, String)>>> = OnceCell::new(); // gid -> (final_path, expected_ext)
-fn redl_target() -> &'static Mutex<HashMap<String, (String, String)>> {
-    REDL_TARGET.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// True if the file begins like an HTML document — an expired/auth-gated link
-/// (e.g. a Gmail attachment) often returns a login/error web page, not the file.
-/// Finish a re-download: validate the freshly-downloaded temp file, then either
-/// replace the original (success) or discard the temp and flag failure — the
-/// original is never touched until we have a good file.
-fn finish_redownload(temp_path: &str, final_path: &str, expected_ext: &str) {
-    let name = std::path::Path::new(final_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file")
-        .to_string();
-    let bad_html = file_looks_html(temp_path)
-        && !expected_ext.is_empty()
-        && expected_ext != "html"
-        && expected_ext != "htm";
-    if bad_html {
-        let _ = std::fs::remove_file(temp_path);
-        let _ = std::fs::remove_file(format!("{temp_path}.aria2"));
-        notify(
-            &format!("✗ Re-download failed: {name}"),
-            "The link returned a web page, not the file — it may have expired or need sign-in.",
-        );
-        return;
-    }
-    // Good file → replace the original (copy+remove fallback across filesystems).
-    let moved = std::fs::rename(temp_path, final_path).is_ok()
-        || (std::fs::copy(temp_path, final_path).is_ok() && {
-            let _ = std::fs::remove_file(temp_path);
-            true
-        });
-    if moved {
-        notify(&format!("✓ Re-downloaded: {name}"), final_path);
-    } else {
-        notify(
-            &format!("✗ Re-download failed: {name}"),
-            "Could not replace the original file.",
-        );
-    }
 }
 
 fn run_on_complete(gid: &str, path: &str, name: &str) {
@@ -3465,54 +3415,7 @@ async fn retry_download(gid: String, cookies: Option<String>) -> Result<String, 
 /// the existing file). `path` is the original file's full path.
 #[tauri::command]
 async fn redownload(url: String, path: String) -> Result<String, String> {
-    if url.trim().is_empty() {
-        return Err("no source url".into());
-    }
-    let (dir, fname) = if !path.trim().is_empty() {
-        let p = std::path::PathBuf::from(&path);
-        let d = p
-            .parent()
-            .map(|x| x.to_path_buf())
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(download_dir);
-        let f = p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("download")
-            .to_string();
-        (d, f)
-    } else {
-        (download_dir(), url_filename(&url))
-    };
-    let fname = if fname.trim().is_empty() {
-        "download".to_string()
-    } else {
-        fname
-    };
-    let ext = std::path::Path::new(&fname)
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    std::fs::create_dir_all(&dir).ok();
-    let temp = format!("{fname}.dm-new");
-    let _ = std::fs::remove_file(dir.join(&temp));
-    let _ = std::fs::remove_file(dir.join(format!("{temp}.aria2")));
-    let mut opts = serde_json::Map::new();
-    opts.insert("dir".into(), json!(dir.display().to_string()));
-    opts.insert("out".into(), json!(temp));
-    opts.insert("allow-overwrite".into(), json!("true"));
-    let gid = client()?
-        .add_uri(vec![url], Value::Object(opts))
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Ok(mut s) = no_organize().lock() {
-        s.insert(gid.clone());
-    }
-    if let Ok(mut m) = redl_target().lock() {
-        m.insert(gid.clone(), (dir.join(&fname).display().to_string(), ext));
-    }
-    Ok(gid)
+    redownload::start_redownload(url, path).await
 }
 
 /// Remove list entries whose file is gone (deleted/moved) or that failed, from
@@ -3690,11 +3593,7 @@ async fn snapshot() -> Result<Snapshot, String> {
         .ok()
         .map(|map| map.clone())
         .unwrap_or_default();
-    let redownload_targets = redl_target()
-        .lock()
-        .ok()
-        .map(|targets| targets.clone())
-        .unwrap_or_default();
+    let redownload_targets = redownload::targets_snapshot();
     let retry_map = retries()
         .lock()
         .ok()
@@ -4314,9 +4213,7 @@ fn start_watcher() {
                         // A re-download landed in a temp file: validate + swap it, drop the
                         // ephemeral task, and skip history/notify — the original entry
                         // already represents this file (so no duplicate/junk row lingers).
-                        if let Some((final_path, ext)) =
-                            redl_target().lock().ok().and_then(|mut m| m.remove(&gid))
-                        {
+                        if let Some((final_path, ext)) = redownload::take_target(&gid) {
                             let temp_path = t
                                 .get("files")
                                 .and_then(|f| f.get(0))
@@ -4324,7 +4221,7 @@ fn start_watcher() {
                                 .and_then(|p| p.as_str())
                                 .unwrap_or("")
                                 .to_string();
-                            finish_redownload(&temp_path, &final_path, &ext);
+                            redownload::finish_redownload(&temp_path, &final_path, &ext, notify);
                             let _ = tauri::async_runtime::block_on(c.remove(&gid));
                             continue;
                         }
