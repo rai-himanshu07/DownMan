@@ -1,6 +1,7 @@
 mod archive;
 mod aria2;
 mod autostart;
+mod browser_bridge;
 mod browser_import;
 mod browser_rules;
 mod browser_takeover;
@@ -30,6 +31,12 @@ use aria2::{Aria2, Snapshot};
 use autostart::{autostart_enabled, autostart_file, repair_autostart_entry, set_autostart};
 #[cfg(test)]
 use autostart::{autostart_entry, desktop_exec_arg, repair_autostart_entry_at};
+use browser_bridge::{
+    BridgeReply, bridge_info, bridge_pairing_begin, bridge_pairing_cancel, bridge_token_rotate,
+    initialize_bridge_token,
+};
+#[cfg(test)]
+use browser_bridge::{load_or_create_bridge_token, pairing_is_open, token_matches};
 #[cfg(test)]
 use browser_import::browser_import_path_allowed;
 use browser_import::{
@@ -100,11 +107,12 @@ use serde_json::{Value, json};
 use settings::{download_dir, legacy_state_dir, load_download_dir, set_download_dir, state_dir};
 use site_jobs::{site_cancelled, site_jobs, site_processes, update_site_job};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+#[cfg(test)]
+use std::io::Write;
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use task_utils::{is_superseded, task_name, url_of_task};
@@ -138,9 +146,6 @@ static REMOTE_STARTED: AtomicBool = AtomicBool::new(false);
 static YTDLP_AUTO: AtomicBool = AtomicBool::new(true);
 static YTDLP_LAST_CHECK: AtomicU64 = AtomicU64::new(0);
 static APP_LAST_CHECK: AtomicU64 = AtomicU64::new(0);
-static LAST_BRIDGE_PING: AtomicU64 = AtomicU64::new(0);
-static BRIDGE_PAIRING_UNTIL: AtomicU64 = AtomicU64::new(0);
-static BRIDGE_TOKEN: OnceCell<Mutex<String>> = OnceCell::new();
 static REMOTE_TOKEN: OnceCell<String> = OnceCell::new();
 /// URLs whose downloads came from the Site Grabber (kept out of the main lists).
 static GRABBED: OnceCell<Mutex<Value>> = OnceCell::new();
@@ -220,86 +225,6 @@ fn monitor_global_stat(client: &Aria2) -> Option<Value> {
     let value = tauri::async_runtime::block_on(client.global_stat()).ok()?;
     *cached = Some((Instant::now(), value.clone()));
     Some(value)
-}
-
-fn bridge_token_file() -> std::path::PathBuf {
-    state_dir().join(".downman-bridge-token")
-}
-
-fn generate_bridge_token() -> String {
-    let mut rng = rand::rng();
-    (0..48)
-        .map(|_| {
-            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-                [rng.random_range(0..62)] as char
-        })
-        .collect()
-}
-
-fn write_private_token(path: &std::path::Path, token: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create bridge token folder: {error}"))?;
-    }
-    let temporary = path.with_extension(format!("token-{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&temporary);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .map_err(|error| format!("could not create bridge token: {error}"))?;
-    file.write_all(token.as_bytes())
-        .and_then(|_| file.write_all(b"\n"))
-        .and_then(|_| file.sync_all())
-        .map_err(|error| format!("could not save bridge token: {error}"))?;
-    std::fs::rename(&temporary, path)
-        .map_err(|error| format!("could not finalize bridge token: {error}"))
-}
-
-fn load_or_create_bridge_token(path: &std::path::Path) -> Result<String, String> {
-    if let Ok(token) = std::fs::read_to_string(path) {
-        let token = token.trim();
-        if token.len() >= 32 && token.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-            return Ok(token.to_string());
-        }
-    }
-    let token = generate_bridge_token();
-    write_private_token(path, &token)?;
-    Ok(token)
-}
-
-fn initialize_bridge_token() -> Result<(), String> {
-    let token = load_or_create_bridge_token(&bridge_token_file())?;
-    let cache = BRIDGE_TOKEN.get_or_init(|| Mutex::new(String::new()));
-    let mut cached = cache
-        .lock()
-        .map_err(|_| "bridge token cache is unavailable".to_string())?;
-    *cached = token;
-    Ok(())
-}
-
-fn bridge_token() -> String {
-    BRIDGE_TOKEN
-        .get_or_init(|| Mutex::new(String::new()))
-        .lock()
-        .map(|token| token.clone())
-        .unwrap_or_default()
-}
-
-fn token_matches(candidate: &str, expected: &str) -> bool {
-    if candidate.len() != expected.len() {
-        return false;
-    }
-    candidate
-        .bytes()
-        .zip(expected.bytes())
-        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-        == 0
-}
-
-fn pairing_is_open(now: u64, until: u64) -> bool {
-    until > 0 && now <= until
 }
 
 fn job_passwords() -> &'static Mutex<HashMap<String, String>> {
@@ -4125,12 +4050,6 @@ fn start_engine() -> Result<Child, String> {
     Ok(child)
 }
 
-const MAX_BRIDGE_BODY_BYTES: u64 = 1024 * 1024;
-const MAX_BRIDGE_WORKERS: usize = 32;
-const BRIDGE_PROTOCOL_VERSION: u32 = 3;
-const BRIDGE_PAIRING_WINDOW_MS: u64 = 60_000;
-static BRIDGE_WORKERS: AtomicUsize = AtomicUsize::new(0);
-
 async fn start_authenticated_takeover(
     request: BrowserTakeoverRequest,
     negotiation_cancelled: Arc<AtomicBool>,
@@ -4231,44 +4150,6 @@ async fn handle_takeover_claim(value: Value) -> Value {
         claims.insert(claim_id, state.clone());
     }
     takeover_claim_json(&state)
-}
-
-struct BridgeWorkerGuard;
-
-impl Drop for BridgeWorkerGuard {
-    fn drop(&mut self) {
-        BRIDGE_WORKERS.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-fn read_bridge_body(reader: &mut dyn std::io::Read) -> std::io::Result<Option<String>> {
-    let mut body = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let read = reader.read(&mut chunk)?;
-        if read == 0 {
-            return String::from_utf8(body)
-                .map(Some)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
-        }
-        if body.len() + read > MAX_BRIDGE_BODY_BYTES as usize {
-            return Ok(None);
-        }
-        body.extend_from_slice(&chunk[..read]);
-    }
-}
-
-fn bridge_request_token(req: &tiny_http::Request) -> &str {
-    req.headers()
-        .iter()
-        .find(|header| header.field.equiv("X-DownMan-Token"))
-        .map(|header| header.value.as_str())
-        .unwrap_or("")
-}
-
-fn bridge_request_authorized(req: &tiny_http::Request) -> bool {
-    let expected = bridge_token();
-    !expected.is_empty() && token_matches(bridge_request_token(req), &expected)
 }
 
 async fn bridge_task_path(gid: &str) -> Result<String, String> {
@@ -4507,57 +4388,6 @@ fn handle_bridge_add(value: &Value) -> bool {
     ok
 }
 
-struct BridgeReply {
-    body: String,
-    status: u16,
-    json_content_type: bool,
-}
-
-impl BridgeReply {
-    fn json(value: Value) -> Self {
-        Self {
-            body: value.to_string(),
-            status: 200,
-            json_content_type: true,
-        }
-    }
-
-    fn json_text(body: String) -> Self {
-        Self {
-            body,
-            status: 200,
-            json_content_type: true,
-        }
-    }
-
-    fn plain(body: &'static str) -> Self {
-        Self {
-            body: body.into(),
-            status: 200,
-            json_content_type: false,
-        }
-    }
-
-    fn with_status(mut self, status: u16) -> Self {
-        self.status = status;
-        self
-    }
-}
-
-fn respond_bridge(request: tiny_http::Request, reply: BridgeReply) {
-    let cors =
-        tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
-    let mut response = tiny_http::Response::from_string(reply.body)
-        .with_status_code(reply.status)
-        .with_header(cors);
-    if reply.json_content_type {
-        let content_type =
-            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-        response = response.with_header(content_type);
-    }
-    let _ = request.respond(response);
-}
-
 fn handle_bridge_get(path: &str) -> Option<BridgeReply> {
     match path {
         "/rules" => Some(BridgeReply::json_text(
@@ -4576,21 +4406,6 @@ fn handle_bridge_get(path: &str) -> Option<BridgeReply> {
         }
         _ => None,
     }
-}
-
-fn known_bridge_post(path: &str) -> bool {
-    matches!(
-        path,
-        "/rules"
-            | "/grab"
-            | "/formats"
-            | "/action"
-            | "/add"
-            | "/takeover"
-            | "/takeover/status"
-            | "/takeover/cancel"
-            | "/takeover/event"
-    )
 }
 
 fn bridge_request_url(value: &Value) -> String {
@@ -4748,161 +4563,9 @@ fn handle_bridge_post(path: &str, value: Value) -> BridgeReply {
     }
 }
 
-fn handle_bridge_request(mut req: tiny_http::Request) {
-    // Local-security gate: a web page must not be able to drive the bridge.
-    // Browser fetches carry an Origin header — allow extension origins and
-    // header-less native callers; refuse anything http(s) or sandboxed.
-    let from_web = req
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Origin"))
-        .map(|h| {
-            let o = h.value.as_str().to_lowercase();
-            o.starts_with("http://") || o.starts_with("https://") || o == "null"
-        })
-        .unwrap_or(false);
-    if from_web {
-        let _ = req.respond(
-            tiny_http::Response::from_string("{\"ok\":false,\"error\":\"forbidden\"}")
-                .with_status_code(403),
-        );
-        return;
-    }
-    let cors =
-        tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
-    let ctype = tiny_http::Header::from_bytes(
-        &b"Access-Control-Allow-Headers"[..],
-        &b"Content-Type, X-DownMan-Token"[..],
-    )
-    .unwrap();
-    if req.method() == &tiny_http::Method::Options {
-        let _ = req.respond(
-            tiny_http::Response::empty(204)
-                .with_header(cors)
-                .with_header(ctype),
-        );
-        return;
-    }
-    let path = req.url().to_string();
-    if path == "/pair" && req.method() == &tiny_http::Method::Post {
-        let now = now_ms() as u64;
-        let until = BRIDGE_PAIRING_UNTIL.swap(0, Ordering::AcqRel);
-        if !pairing_is_open(now, until) {
-            let _ = req.respond(
-                tiny_http::Response::from_string(
-                    json!({
-                        "ok": false,
-                        "error": "open pairing from DownMan Settings first",
-                        "protocolVersion": BRIDGE_PROTOCOL_VERSION
-                    })
-                    .to_string(),
-                )
-                .with_status_code(403)
-                .with_header(cors),
-            );
-            return;
-        }
-        LAST_BRIDGE_PING.store(now, Ordering::Relaxed);
-        let _ = req.respond(
-            tiny_http::Response::from_string(
-                json!({
-                    "ok": true,
-                    "token": bridge_token(),
-                    "protocolVersion": BRIDGE_PROTOCOL_VERSION
-                })
-                .to_string(),
-            )
-            .with_header(cors),
-        );
-        return;
-    }
-    if !bridge_request_authorized(&req) {
-        let _ = req.respond(
-            tiny_http::Response::from_string(
-                json!({
-                    "ok": false,
-                    "error": "browser extension is not paired",
-                    "code": "unauthorized",
-                    "protocolVersion": BRIDGE_PROTOCOL_VERSION
-                })
-                .to_string(),
-            )
-            .with_status_code(401)
-            .with_header(cors),
-        );
-        return;
-    }
-    LAST_BRIDGE_PING.store(now_ms() as u64, Ordering::Relaxed);
-    if req.method() == &tiny_http::Method::Get
-        && let Some(reply) = handle_bridge_get(&path)
-    {
-        respond_bridge(req, reply);
-        return;
-    }
-    let known_post = req.method() == &tiny_http::Method::Post && known_bridge_post(&path);
-    if !known_post {
-        let _ = req.respond(
-            tiny_http::Response::from_string("{\"ok\":false,\"error\":\"not found\"}")
-                .with_status_code(404)
-                .with_header(cors),
-        );
-        return;
-    }
-    let body = match read_bridge_body(req.as_reader()) {
-        Ok(Some(body)) => body,
-        Ok(None) => {
-            let _ = req.respond(
-                tiny_http::Response::from_string("{\"ok\":false,\"error\":\"request too large\"}")
-                    .with_status_code(413)
-                    .with_header(cors),
-            );
-            return;
-        }
-        Err(_) => {
-            let _ = req.respond(
-                tiny_http::Response::from_string(
-                    "{\"ok\":false,\"error\":\"invalid request body\"}",
-                )
-                .with_status_code(400)
-                .with_header(cors),
-            );
-            return;
-        }
-    };
-    if body.len() as u64 > MAX_BRIDGE_BODY_BYTES {
-        let _ = req.respond(
-            tiny_http::Response::from_string("{\"ok\":false,\"error\":\"request too large\"}")
-                .with_status_code(413)
-                .with_header(cors),
-        );
-        return;
-    }
-    let v: Value = serde_json::from_str(&body).unwrap_or(json!({}));
-    respond_bridge(req, handle_bridge_post(&path, v));
-}
-
 /// Local HTTP bridge so browser extensions can POST downloads to DownMan.
 fn start_bridge() {
-    std::thread::spawn(|| {
-        let server = match tiny_http::Server::http("127.0.0.1:6802") {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        for req in server.incoming_requests() {
-            if BRIDGE_WORKERS.fetch_add(1, Ordering::Relaxed) >= MAX_BRIDGE_WORKERS {
-                BRIDGE_WORKERS.fetch_sub(1, Ordering::Relaxed);
-                let _ = req.respond(
-                    tiny_http::Response::from_string("{\"ok\":false,\"error\":\"bridge busy\"}")
-                        .with_status_code(503),
-                );
-                continue;
-            }
-            std::thread::spawn(move || {
-                let _guard = BridgeWorkerGuard;
-                handle_bridge_request(req);
-            });
-        }
-    });
+    browser_bridge::start_bridge(handle_bridge_get, handle_bridge_post);
 }
 
 #[tauri::command]
@@ -7799,52 +7462,6 @@ fn remote_info() -> Value {
         "token": remote_token(),
         "url": format!("http://{}:6803/?t={}", local_ip(), remote_token())
     })
-}
-
-/// Info about the browser-extension bridge — port, running status, last ping timestamp.
-#[tauri::command]
-fn bridge_info() -> Value {
-    let now = now_ms() as u64;
-    let pairing_until = BRIDGE_PAIRING_UNTIL.load(Ordering::Relaxed);
-    json!({
-        "port": 6802,
-        "url": "http://127.0.0.1:6802",
-        "running": true,
-        "authRequired": true,
-        "protocolVersion": BRIDGE_PROTOCOL_VERSION,
-        "pairingUntilMs": if pairing_is_open(now, pairing_until) { pairing_until } else { 0 },
-        "extensionFolder": "extensions",
-        "lastPingMs": LAST_BRIDGE_PING.load(Ordering::Relaxed),
-    })
-}
-
-#[tauri::command]
-fn bridge_pairing_begin() -> Value {
-    let until = now_ms() as u64 + BRIDGE_PAIRING_WINDOW_MS;
-    BRIDGE_PAIRING_UNTIL.store(until, Ordering::Release);
-    json!({
-        "pairingUntilMs": until,
-        "protocolVersion": BRIDGE_PROTOCOL_VERSION
-    })
-}
-
-#[tauri::command]
-fn bridge_pairing_cancel() {
-    BRIDGE_PAIRING_UNTIL.store(0, Ordering::Release);
-}
-
-#[tauri::command]
-fn bridge_token_rotate() -> Result<Value, String> {
-    let token = generate_bridge_token();
-    write_private_token(&bridge_token_file(), &token)?;
-    let mut cached = BRIDGE_TOKEN
-        .get_or_init(|| Mutex::new(String::new()))
-        .lock()
-        .map_err(|_| "bridge token cache is unavailable".to_string())?;
-    *cached = token;
-    BRIDGE_PAIRING_UNTIL.store(0, Ordering::Release);
-    LAST_BRIDGE_PING.store(0, Ordering::Relaxed);
-    Ok(json!({ "rotated": true }))
 }
 
 /// Resolve the bundled extension folder path and the pre-built .zip/.xpi archives.
