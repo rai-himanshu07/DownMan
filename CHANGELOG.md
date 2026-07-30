@@ -5,8 +5,6 @@ All notable changes to DownMan are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
 ## [1.3.0] — 2026-07-30
 
 ### Added
@@ -345,7 +343,6 @@ extension share one version line; the extension's 0.1.0–0.1.1 builds were pre�
   web pages are rejected, so a website cannot drive the download manager. See
   [`SECURITY.md`](SECURITY.md).
 
-[Unreleased]: https://github.com/rai-himanshu07/DownMan/compare/v1.3.0...HEAD
 [1.3.0]: https://github.com/rai-himanshu07/DownMan/releases/tag/v1.3.0
 [1.2.0]: https://github.com/rai-himanshu07/DownMan/releases/tag/v1.2.0
 [1.1.0]: https://github.com/rai-himanshu07/DownMan/releases/tag/v1.1.0
