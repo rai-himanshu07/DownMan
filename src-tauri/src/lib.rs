@@ -2262,6 +2262,60 @@ fn build_site_download_command(spec: SiteCommandSpec<'_>) -> Command {
     command
 }
 
+type MediaErrorBuffer = Arc<Mutex<Vec<String>>>;
+
+fn spawn_site_stderr_reader(
+    stderr: Option<std::process::ChildStderr>,
+    progress_id: String,
+) -> (MediaErrorBuffer, std::thread::JoinHandle<()>) {
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let writer_errors = errors.clone();
+    let reader = std::thread::spawn(move || {
+        if let Some(stderr) = stderr {
+            let mut progress = FfmpegProgressRecord::default();
+            let mut previous_size = 0u64;
+            let mut previous_sample = Instant::now();
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(publish) = consume_ffmpeg_progress_line(&mut progress, &line) {
+                    if publish {
+                        let sampled_at = Instant::now();
+                        let sample_seconds =
+                            sampled_at.duration_since(previous_sample).as_secs_f64();
+                        let bytes_per_second = if sample_seconds > 0.0 {
+                            progress
+                                .total_size
+                                .saturating_sub(previous_size)
+                                .checked_div((sample_seconds.max(0.001) * 1000.0) as u64)
+                                .unwrap_or(0)
+                                .saturating_mul(1000)
+                        } else {
+                            0
+                        };
+                        previous_size = progress.total_size;
+                        previous_sample = sampled_at;
+                        update_site_job(&progress_id, |job| {
+                            job["completedLength"] = json!(progress.total_size.to_string());
+                            job["downloadSpeed"] = json!(bytes_per_second.to_string());
+                            job["dmElapsedSeconds"] =
+                                json!(progress.out_time_us as f64 / 1_000_000.0);
+                            job["dmProcessingSpeed"] = json!(progress.processing_speed);
+                        });
+                    }
+                    continue;
+                }
+                if let Ok(mut errors) = writer_errors.lock() {
+                    errors.push(line);
+                    if errors.len() > 60 {
+                        let overflow = errors.len() - 60;
+                        errors.drain(0..overflow);
+                    }
+                }
+            }
+        }
+    });
+    (errors, reader)
+}
+
 fn start_site_download_with_fallbacks(
     url: String,
     mut options: MediaDownloadOptions,
@@ -2410,53 +2464,7 @@ fn start_site_download_with_fallbacks(
     let url_log = url.clone();
     let fmt_log = format.clone();
 
-    // Capture yt-dlp's stderr so a failed download reports *why* instead of vanishing.
-    let errbuf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let errbuf_w = errbuf.clone();
-    let progress_id = id.clone();
-    let stderr_reader = std::thread::spawn(move || {
-        if let Some(err) = stderr {
-            let mut progress = FfmpegProgressRecord::default();
-            let mut previous_size = 0u64;
-            let mut previous_sample = Instant::now();
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                if let Some(publish) = consume_ffmpeg_progress_line(&mut progress, &line) {
-                    if publish {
-                        let sampled_at = Instant::now();
-                        let sample_seconds =
-                            sampled_at.duration_since(previous_sample).as_secs_f64();
-                        let bytes_per_second = if sample_seconds > 0.0 {
-                            progress
-                                .total_size
-                                .saturating_sub(previous_size)
-                                .checked_div((sample_seconds.max(0.001) * 1000.0) as u64)
-                                .unwrap_or(0)
-                                .saturating_mul(1000)
-                        } else {
-                            0
-                        };
-                        previous_size = progress.total_size;
-                        previous_sample = sampled_at;
-                        update_site_job(&progress_id, |job| {
-                            job["completedLength"] = json!(progress.total_size.to_string());
-                            job["downloadSpeed"] = json!(bytes_per_second.to_string());
-                            job["dmElapsedSeconds"] =
-                                json!(progress.out_time_us as f64 / 1_000_000.0);
-                            job["dmProcessingSpeed"] = json!(progress.processing_speed);
-                        });
-                    }
-                    continue;
-                }
-                if let Ok(mut b) = errbuf_w.lock() {
-                    b.push(line);
-                    if b.len() > 60 {
-                        let n = b.len() - 60;
-                        b.drain(0..n);
-                    }
-                }
-            }
-        }
-    });
+    let (errbuf, stderr_reader) = spawn_site_stderr_reader(stderr, id.clone());
 
     std::thread::spawn(move || {
         let mut invalid_output = None;
