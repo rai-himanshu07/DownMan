@@ -2131,6 +2131,137 @@ fn start_site_download(url: String, options: MediaDownloadOptions) -> Result<Str
     start_site_download_with_fallbacks(url, options, Vec::new(), false, false, None)
 }
 
+struct SiteCommandSpec<'a> {
+    url: &'a str,
+    out_template: &'a std::path::Path,
+    out_name: Option<&'a str>,
+    format: &'a str,
+    referer: Option<&'a str>,
+    cookies_browser: Option<&'a str>,
+    subs: bool,
+    sponsorblock: bool,
+    profile: &'a DownloadProfile,
+    network: &'a scheduler::NetworkOverride,
+    forced_manifest: Option<MediaPayloadIssue>,
+}
+
+fn build_site_download_command(spec: SiteCommandSpec<'_>) -> Command {
+    let mut command = Command::new(ytdlp_bin());
+    command
+        .env("PYTHONUNBUFFERED", "1")
+        .env("PATH", augmented_path())
+        .arg("--newline")
+        .arg("--progress")
+        .arg("--no-playlist")
+        .arg("--no-mtime")
+        .arg("-o")
+        .arg(spec.out_template)
+        .arg("--progress-template")
+        .arg("download:DM\u{a7}%(progress.downloaded_bytes)s\u{a7}%(progress.total_bytes)s\u{a7}%(progress.total_bytes_estimate)s\u{a7}%(progress.speed)s\u{a7}%(info.title)s")
+        .arg("--no-simulate")
+        .arg("--print")
+        .arg("before_dl:DMINFO\u{a7}%(duration)s\u{a7}%(filesize)s\u{a7}%(filesize_approx)s\u{a7}%(title)s")
+        .arg("--print")
+        .arg("after_move:DMFILE\u{a7}%(filepath)s");
+    if spec
+        .out_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .is_none()
+    {
+        command.arg("--restrict-filenames");
+    }
+    if let Some(runtime) = js_runtime() {
+        command.arg("--js-runtimes").arg(runtime);
+    }
+    for argument in media_policy::command_args(
+        spec.profile,
+        (!spec.format.trim().is_empty()).then_some(spec.format),
+        spec.subs,
+        spec.sponsorblock,
+    ) {
+        command.arg(argument);
+    }
+    let proxy = if spec.network.proxy.is_empty() {
+        spec.profile.proxy.as_str()
+    } else {
+        spec.network.proxy.as_str()
+    };
+    if !proxy.trim().is_empty() {
+        command.arg("--proxy").arg(proxy.trim());
+    }
+    let user_agent = if spec.network.user_agent.is_empty() {
+        spec.profile.user_agent.as_str()
+    } else {
+        spec.network.user_agent.as_str()
+    };
+    if !user_agent.trim().is_empty() {
+        command.arg("--user-agent").arg(user_agent.trim());
+    }
+    let headers = if spec.network.headers.is_empty() {
+        &spec.profile.headers
+    } else {
+        &spec.network.headers
+    };
+    for header in headers {
+        command.arg("--add-header").arg(header);
+    }
+    let speed_limit = if spec.network.max_download_limit.is_empty() {
+        spec.profile.max_download_limit.as_str()
+    } else {
+        spec.network.max_download_limit.as_str()
+    };
+    if !speed_limit.trim().is_empty() {
+        command.arg("--limit-rate").arg(speed_limit.trim());
+    }
+    let connections = if spec.network.connections > 0 {
+        spec.network.connections
+    } else {
+        spec.profile.connections
+    };
+    if connections > 0 {
+        command
+            .arg("--concurrent-fragments")
+            .arg(connections.to_string());
+    }
+    if spec.profile.retries > 0 {
+        command
+            .arg("--retries")
+            .arg(spec.profile.retries.to_string());
+    }
+    if let Some(input_format) = spec
+        .forced_manifest
+        .and_then(MediaPayloadIssue::ffmpeg_input_format)
+    {
+        command
+            .arg("--downloader")
+            .arg("ffmpeg")
+            .arg("--downloader-args")
+            .arg(format!("ffmpeg_i:-f {input_format}"))
+            .arg("--downloader-args")
+            .arg("ffmpeg_o:-progress pipe:2 -nostats");
+    }
+    if let Some(referer) = spec.referer.filter(|referer| !referer.is_empty()) {
+        command.arg("--referer").arg(referer);
+    }
+    let cookies_browser = if spec.network.cookies_browser.is_empty() {
+        spec.cookies_browser
+    } else {
+        Some(spec.network.cookies_browser.as_str())
+    };
+    if let Some(browser) =
+        cookies_browser.filter(|browser| !browser.is_empty() && *browser != "none")
+    {
+        command.arg("--cookies-from-browser").arg(browser);
+    }
+    command.process_group(0);
+    command
+        .arg(spec.url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
 fn start_site_download_with_fallbacks(
     url: String,
     mut options: MediaDownloadOptions,
@@ -2233,113 +2364,22 @@ fn start_site_download_with_fallbacks(
     }));
     assign_profile_queue(&url, &profile);
 
-    let mut cmd = Command::new(ytdlp_bin());
-    // PYTHONUNBUFFERED forces yt-dlp (a frozen Python binary) to flush stdout per line,
-    // and --progress forces it to emit progress at all: yt-dlp suppresses the progress
-    // display when neither stdout nor stderr is a TTY (which is the case here, both piped),
-    // so without it the UI only sees the final line and jumps 0% -> 100%.
-    cmd.env("PYTHONUNBUFFERED", "1")
-        .env("PATH", augmented_path())
-        .arg("--newline")
-        .arg("--progress")
-        .arg("--no-playlist")
-        .arg("--no-mtime")
-        .arg("-o")
-        .arg(&out_template)
-        .arg("--progress-template")
-        .arg("download:DM\u{a7}%(progress.downloaded_bytes)s\u{a7}%(progress.total_bytes)s\u{a7}%(progress.total_bytes_estimate)s\u{a7}%(progress.speed)s\u{a7}%(info.title)s")
-        .arg("--no-simulate")
-        .arg("--print")
-        .arg("before_dl:DMINFO\u{a7}%(duration)s\u{a7}%(filesize)s\u{a7}%(filesize_approx)s\u{a7}%(title)s")
-        .arg("--print")
-        .arg("after_move:DMFILE\u{a7}%(filepath)s");
-    if out_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .is_none()
-    {
-        cmd.arg("--restrict-filenames");
-    }
-    if let Some(rt) = js_runtime() {
-        cmd.arg("--js-runtimes").arg(rt);
-    }
-    for a in media_policy::command_args(
-        &profile,
-        (!format.trim().is_empty()).then_some(format.as_str()),
+    let referer_fb = referer.clone();
+    let mut command = build_site_download_command(SiteCommandSpec {
+        url: &url,
+        out_template: &out_template,
+        out_name: out_name.as_deref(),
+        format: &format,
+        referer: referer.as_deref(),
+        cookies_browser: cookies_browser.as_deref(),
         subs,
         sponsorblock,
-    ) {
-        cmd.arg(a);
-    }
-    let proxy = if job_network.proxy.is_empty() {
-        profile.proxy.as_str()
-    } else {
-        job_network.proxy.as_str()
-    };
-    if !proxy.trim().is_empty() {
-        cmd.arg("--proxy").arg(proxy.trim());
-    }
-    let user_agent = if job_network.user_agent.is_empty() {
-        profile.user_agent.as_str()
-    } else {
-        job_network.user_agent.as_str()
-    };
-    if !user_agent.trim().is_empty() {
-        cmd.arg("--user-agent").arg(user_agent.trim());
-    }
-    let headers = if job_network.headers.is_empty() {
-        &profile.headers
-    } else {
-        &job_network.headers
-    };
-    for header in headers {
-        cmd.arg("--add-header").arg(header);
-    }
-    let speed_limit = if job_network.max_download_limit.is_empty() {
-        profile.max_download_limit.as_str()
-    } else {
-        job_network.max_download_limit.as_str()
-    };
-    if !speed_limit.trim().is_empty() {
-        cmd.arg("--limit-rate").arg(speed_limit.trim());
-    }
-    let connections = if job_network.connections > 0 {
-        job_network.connections
-    } else {
-        profile.connections
-    };
-    if connections > 0 {
-        cmd.arg("--concurrent-fragments")
-            .arg(connections.to_string());
-    }
-    if profile.retries > 0 {
-        cmd.arg("--retries").arg(profile.retries.to_string());
-    }
-    if let Some(input_format) = forced_manifest.and_then(MediaPayloadIssue::ffmpeg_input_format) {
-        cmd.arg("--downloader")
-            .arg("ffmpeg")
-            .arg("--downloader-args")
-            .arg(format!("ffmpeg_i:-f {input_format}"))
-            .arg("--downloader-args")
-            .arg("ffmpeg_o:-progress pipe:2 -nostats");
-    }
-    let referer_fb = referer.clone();
-    if let Some(r) = referer.filter(|r| !r.is_empty()) {
-        cmd.arg("--referer").arg(r);
-    }
-    let cookies_browser = if job_network.cookies_browser.is_empty() {
-        cookies_browser
-    } else {
-        Some(job_network.cookies_browser.clone())
-    };
-    if let Some(b) = cookies_browser.filter(|b| !b.is_empty() && b != "none") {
-        cmd.arg("--cookies-from-browser").arg(b);
-    }
-    cmd.process_group(0);
-    cmd.arg(&url).stdout(Stdio::piped()).stderr(Stdio::piped());
+        profile: &profile,
+        network: &job_network,
+        forced_manifest,
+    });
 
-    let mut child = match cmd.spawn() {
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
             if let Some(path) = output_reservation.as_deref() {
