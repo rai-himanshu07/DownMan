@@ -1,7 +1,10 @@
 use anyhow::{Result, anyhow};
+use once_cell::sync::OnceCell;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::time::Duration;
+
+pub(crate) static ARIA2: OnceCell<Aria2> = OnceCell::new();
 
 /// Minimal aria2 JSON-RPC client over HTTP.
 #[derive(Clone)]

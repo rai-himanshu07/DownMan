@@ -30,7 +30,7 @@ mod task_utils;
 mod trackers;
 mod url_utils;
 
-use aria2::{Aria2, Snapshot};
+use aria2::{ARIA2, Aria2, Snapshot};
 use autostart::{autostart_enabled, autostart_file, repair_autostart_entry, set_autostart};
 #[cfg(test)]
 use autostart::{autostart_entry, desktop_exec_arg, repair_autostart_entry_at};
@@ -140,7 +140,6 @@ use url_utils::{
     cd_filename, ext_for_ctype, filename_with_ext, host_of, percent_decode, url_filename,
 };
 
-static ARIA2: OnceCell<Aria2> = OnceCell::new();
 /// Process groups for legacy ffmpeg HLS downloads, so Quit cannot orphan them.
 static AUX_PROCESSES: OnceCell<Mutex<HashSet<u32>>> = OnceCell::new();
 static APP: OnceCell<tauri::AppHandle> = OnceCell::new();

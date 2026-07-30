@@ -1,4 +1,4 @@
-use crate::{ARIA2, settings::state_dir};
+use crate::{aria2::ARIA2, settings::state_dir};
 use once_cell::sync::OnceCell;
 use serde_json::json;
 use std::sync::Mutex;
