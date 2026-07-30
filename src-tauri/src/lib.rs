@@ -2401,6 +2401,206 @@ fn consume_site_stdout(
     invalid_output
 }
 
+struct SiteFinalizationContext {
+    job_id: String,
+    source_url: String,
+    format: String,
+    referer: Option<String>,
+    output_reservation: Option<String>,
+    fallback_options: MediaDownloadOptions,
+    fallback_candidates: Vec<MediaCandidate>,
+    force_ytdlp: bool,
+    transport_retry_attempted: bool,
+    forced_manifest: Option<MediaPayloadIssue>,
+}
+
+fn finalize_site_download(
+    mut child: Child,
+    stdout: Option<std::process::ChildStdout>,
+    stderr_reader: std::thread::JoinHandle<()>,
+    error_buffer: MediaErrorBuffer,
+    context: SiteFinalizationContext,
+) {
+    let SiteFinalizationContext {
+        job_id,
+        source_url,
+        format,
+        referer,
+        output_reservation,
+        fallback_options,
+        fallback_candidates,
+        force_ytdlp,
+        transport_retry_attempted,
+        forced_manifest,
+    } = context;
+    let invalid_output = consume_site_stdout(stdout, &job_id, &source_url);
+    let process_success = child.wait().map(|status| status.success()).unwrap_or(false);
+    let _ = stderr_reader.join();
+    if let Some(path) = output_reservation.as_deref() {
+        unreserve(path);
+    }
+    if let Ok(mut processes) = site_processes().lock() {
+        processes.remove(&job_id);
+    }
+    let cancelled = site_cancelled()
+        .lock()
+        .map(|mut ids| ids.remove(&job_id))
+        .unwrap_or(false);
+    if cancelled {
+        return;
+    }
+    let mut error_lines = error_buffer
+        .lock()
+        .map(|errors| errors.clone())
+        .unwrap_or_default();
+    if let Some((path, issue)) = invalid_output.as_ref() {
+        let _ = std::fs::remove_file(path);
+        error_lines.push(format!(
+            "ERROR: Downloaded response was an {}, not a media file",
+            issue.description()
+        ));
+    }
+    let success = process_success && invalid_output.is_none();
+    if !success {
+        if forced_manifest.is_none()
+            && let Some((_, issue)) = invalid_output.as_ref()
+            && issue.ffmpeg_input_format().is_some()
+            && let Ok(retry_id) = start_site_download_with_fallbacks(
+                source_url.clone(),
+                fallback_options.clone(),
+                fallback_candidates.clone(),
+                true,
+                transport_retry_attempted,
+                Some(*issue),
+            )
+        {
+            transfer_job_metadata(&job_id, &retry_id);
+            if let Ok(mut jobs) = site_jobs().lock() {
+                jobs.retain(|job| job.get("gid").and_then(Value::as_str) != Some(job_id.as_str()));
+            }
+            return;
+        }
+        if !transport_retry_attempted
+            && error_lines
+                .iter()
+                .any(|line| retryable_media_transport_error(line))
+            && let Ok(retry_id) = start_site_download_with_fallbacks(
+                source_url.clone(),
+                fallback_options.clone(),
+                fallback_candidates.clone(),
+                force_ytdlp,
+                true,
+                forced_manifest,
+            )
+        {
+            transfer_job_metadata(&job_id, &retry_id);
+            if let Ok(mut jobs) = site_jobs().lock() {
+                jobs.retain(|job| job.get("gid").and_then(Value::as_str) != Some(job_id.as_str()));
+            }
+            return;
+        }
+        let unsupported_url = error_lines
+            .iter()
+            .rev()
+            .find_map(|line| {
+                line.split("Unsupported URL:")
+                    .nth(1)
+                    .map(|value| value.split_whitespace().next().unwrap_or("").to_string())
+            })
+            .map(|url| unwrap_media_url(&url))
+            .filter(|url| url.starts_with("http"));
+        let direct_url = unsupported_url.filter(|url| {
+            is_direct_file_url(url) || {
+                let candidate_url = url.clone();
+                let candidate_referer = referer.clone();
+                tauri::async_runtime::block_on(async move {
+                    url_is_media(&candidate_url, candidate_referer.as_deref()).await
+                })
+            }
+        });
+        if let Some(url) = direct_url {
+            let candidate = MediaCandidate {
+                url,
+                kind: "file".into(),
+                content_type: None,
+            };
+            if start_direct_media(&candidate, &fallback_options, &Routing::just(Route::Aria2))
+                .is_ok()
+            {
+                if let Ok(mut jobs) = site_jobs().lock() {
+                    jobs.retain(|job| {
+                        job.get("gid").and_then(Value::as_str) != Some(job_id.as_str())
+                    });
+                }
+                return;
+            }
+        }
+        if !fallback_candidates.is_empty()
+            && start_media_candidates(fallback_candidates, fallback_options).is_ok()
+        {
+            if let Ok(mut jobs) = site_jobs().lock() {
+                jobs.retain(|job| job.get("gid").and_then(Value::as_str) != Some(job_id.as_str()));
+            }
+            return;
+        }
+        let log_path = download_dir().join("downman-ytdlp.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "\n=== {job_id} | -f {format} | {source_url} ===");
+            for line in &error_lines {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+    let reason = error_lines
+        .iter()
+        .rev()
+        .find(|line| line.contains("ERROR"))
+        .or_else(|| error_lines.last())
+        .cloned()
+        .unwrap_or_default();
+    let mut completed_path = String::new();
+    update_site_job(&job_id, |job| {
+        job["status"] = json!(if success { "complete" } else { "error" });
+        job["downloadSpeed"] = json!("0");
+        if success {
+            let total = job["totalLength"].clone();
+            job["completedLength"] = total;
+            completed_path = job["files"][0]["path"].as_str().unwrap_or("").to_string();
+        } else if !reason.is_empty() {
+            let mut message: String = reason
+                .trim()
+                .trim_start_matches("ERROR: ")
+                .chars()
+                .take(200)
+                .collect();
+            let lowercase = message.to_lowercase();
+            if lowercase.contains("sign in to confirm")
+                || lowercase.contains("not a bot")
+                || lowercase.contains(" 403")
+                || lowercase.contains("http error 403")
+            {
+                message.push_str(
+                    "  — tip: enable “cookies from browser” in the DownMan extension options.",
+                );
+            }
+            job["errorMessage"] = json!(message);
+        }
+    });
+    if success && !completed_path.is_empty() {
+        let name = std::path::Path::new(&completed_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("video")
+            .to_string();
+        notify(&format!("✓ Downloaded: {name}"), &completed_path);
+    }
+}
+
 fn start_site_download_with_fallbacks(
     url: String,
     mut options: MediaDownloadOptions,
@@ -2552,176 +2752,24 @@ fn start_site_download_with_fallbacks(
     let (errbuf, stderr_reader) = spawn_site_stderr_reader(stderr, id.clone());
 
     std::thread::spawn(move || {
-        let invalid_output = consume_site_stdout(stdout, &id2, &url_log);
-        let process_success = child.wait().map(|s| s.success()).unwrap_or(false);
-        let _ = stderr_reader.join();
-        if let Some(path) = output_reservation.as_deref() {
-            unreserve(path);
-        }
-        if let Ok(mut processes) = site_processes().lock() {
-            processes.remove(&id2);
-        }
-        let cancelled = site_cancelled()
-            .lock()
-            .map(|mut ids| ids.remove(&id2))
-            .unwrap_or(false);
-        if cancelled {
-            return;
-        }
-        let mut errlines = errbuf.lock().map(|b| b.clone()).unwrap_or_default();
-        if let Some((path, issue)) = invalid_output.as_ref() {
-            let _ = std::fs::remove_file(path);
-            errlines.push(format!(
-                "ERROR: Downloaded response was an {}, not a media file",
-                issue.description()
-            ));
-        }
-        let success = process_success && invalid_output.is_none();
-        if !success {
-            if forced_manifest.is_none()
-                && let Some((_, issue)) = invalid_output.as_ref()
-                && issue.ffmpeg_input_format().is_some()
-                && let Ok(retry_id) = start_site_download_with_fallbacks(
-                    url_log.clone(),
-                    fallback_options.clone(),
-                    fallback_candidates.clone(),
-                    true,
-                    transport_retry_attempted,
-                    Some(*issue),
-                )
-            {
-                transfer_job_metadata(&id2, &retry_id);
-                if let Ok(mut jobs) = site_jobs().lock() {
-                    jobs.retain(|job| job.get("gid").and_then(Value::as_str) != Some(id2.as_str()));
-                }
-                return;
-            }
-            if !transport_retry_attempted
-                && errlines
-                    .iter()
-                    .any(|line| retryable_media_transport_error(line))
-                && let Ok(retry_id) = start_site_download_with_fallbacks(
-                    url_log.clone(),
-                    fallback_options.clone(),
-                    fallback_candidates.clone(),
-                    force_ytdlp,
-                    true,
-                    forced_manifest,
-                )
-            {
-                transfer_job_metadata(&id2, &retry_id);
-                if let Ok(mut jobs) = site_jobs().lock() {
-                    jobs.retain(|job| job.get("gid").and_then(Value::as_str) != Some(id2.as_str()));
-                }
-                return;
-            }
-            // yt-dlp rejected the page's resolved media as an "Unsupported URL". If that
-            // URL is really a direct file — a known media extension, or (extensionless CDN
-            // links) the server reports a media/binary content-type — hand it to aria2,
-            // which downloads files yt-dlp refuses, instead of a dead-end error.
-            let bad = errlines
-                .iter()
-                .rev()
-                .find_map(|l| {
-                    l.split("Unsupported URL:")
-                        .nth(1)
-                        .map(|s| s.split_whitespace().next().unwrap_or("").to_string())
-                })
-                .map(|u| unwrap_media_url(&u))
-                .filter(|u| u.starts_with("http"));
-            let direct = bad.filter(|u| {
-                is_direct_file_url(u) || {
-                    let (u2, r2) = (u.clone(), referer_fb.clone());
-                    tauri::async_runtime::block_on(
-                        async move { url_is_media(&u2, r2.as_deref()).await },
-                    )
-                }
-            });
-            if let Some(furl) = direct {
-                let candidate = MediaCandidate {
-                    url: furl,
-                    kind: "file".into(),
-                    content_type: None,
-                };
-                if start_direct_media(&candidate, &fallback_options, &Routing::just(Route::Aria2))
-                    .is_ok()
-                {
-                    // The aria2 task now represents this download; drop the pseudo-task.
-                    if let Ok(mut jobs) = site_jobs().lock() {
-                        jobs.retain(|j| {
-                            j.get("gid").and_then(|g| g.as_str()) != Some(id2.as_str())
-                        });
-                    }
-                    return;
-                }
-            }
-            if !fallback_candidates.is_empty()
-                && start_media_candidates(fallback_candidates, fallback_options).is_ok()
-            {
-                if let Ok(mut jobs) = site_jobs().lock() {
-                    jobs.retain(|j| j.get("gid").and_then(|g| g.as_str()) != Some(id2.as_str()));
-                }
-                return;
-            }
-            // Persist the stderr tail so the user can troubleshoot a failed capture.
-            let logp = download_dir().join("downman-ytdlp.log");
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&logp)
-            {
-                use std::io::Write;
-                let _ = writeln!(f, "\n=== {id2} | -f {fmt_log} | {url_log} ===");
-                for l in &errlines {
-                    let _ = writeln!(f, "{l}");
-                }
-            }
-        }
-        // Surface the most relevant error line (yt-dlp prefixes hard errors with "ERROR").
-        let reason = errlines
-            .iter()
-            .rev()
-            .find(|l| l.contains("ERROR"))
-            .or_else(|| errlines.last())
-            .cloned()
-            .unwrap_or_default();
-        let mut done_path = String::new();
-        update_site_job(&id2, |j| {
-            j["status"] = json!(if success { "complete" } else { "error" });
-            j["downloadSpeed"] = json!("0");
-            if success {
-                let t = j["totalLength"].clone();
-                j["completedLength"] = t;
-                done_path = j["files"][0]["path"].as_str().unwrap_or("").to_string();
-            } else if !reason.is_empty() {
-                let mut msg: String = reason
-                    .trim()
-                    .trim_start_matches("ERROR: ")
-                    .chars()
-                    .take(200)
-                    .collect();
-                let low = msg.to_lowercase();
-                // The #1 extractor failure: media fetch is bot-gated. Cookies fix it.
-                if low.contains("sign in to confirm")
-                    || low.contains("not a bot")
-                    || low.contains(" 403")
-                    || low.contains("http error 403")
-                {
-                    msg.push_str(
-                        "  — tip: enable “cookies from browser” in the DownMan extension options.",
-                    );
-                }
-                j["errorMessage"] = json!(msg);
-            }
-        });
-        if success && !done_path.is_empty() {
-            let dname = std::path::Path::new(&done_path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("video")
-                .to_string();
-            notify(&format!("✓ Downloaded: {dname}"), &done_path);
-        }
+        finalize_site_download(
+            child,
+            stdout,
+            stderr_reader,
+            errbuf,
+            SiteFinalizationContext {
+                job_id: id2,
+                source_url: url_log,
+                format: fmt_log,
+                referer: referer_fb,
+                output_reservation,
+                fallback_options,
+                fallback_candidates,
+                force_ytdlp,
+                transport_retry_attempted,
+                forced_manifest,
+            },
+        );
     });
     Ok(id)
 }
