@@ -112,3 +112,10 @@ pub(crate) fn filename_with_ext(url: &str, content_type: Option<&str>) -> String
     }
     name
 }
+
+pub(crate) fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_default()
+}

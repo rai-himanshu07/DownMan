@@ -5,6 +5,7 @@ mod file_naming;
 mod media_policy;
 mod preflight;
 mod profiles;
+mod routing;
 mod scheduler;
 mod search;
 mod state_db;
@@ -24,6 +25,12 @@ use once_cell::sync::{Lazy, OnceCell};
 use profiles::DownloadProfile;
 use rand::RngExt;
 use regex::Regex;
+use routing::{
+    Route, Routing, decide_route, is_direct_file_url, is_torrent_like,
+    should_shortcut_site_to_direct, url_is_media,
+};
+#[cfg(test)]
+use routing::{is_known_ytdlp_host, is_stream_manifest, route_from_media_evidence};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -36,7 +43,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Manager;
 use tokio::io::AsyncWriteExt;
-use url_utils::{cd_filename, ext_for_ctype, filename_with_ext, percent_decode, url_filename};
+use url_utils::{
+    cd_filename, ext_for_ctype, filename_with_ext, host_of, percent_decode, url_filename,
+};
 
 static ARIA2: OnceCell<Aria2> = OnceCell::new();
 static SITE_JOBS: OnceCell<Mutex<Vec<Value>>> = OnceCell::new();
@@ -2377,53 +2386,6 @@ async fn probe_url(url: String, referer: Option<String>) -> (Option<String>, u64
 
 /// HEAD the URL and report whether the server serves media/binary content. Used as a
 /// content-type safety net for extensionless URLs (no file suffix to match on).
-async fn url_is_media(url: &str, referer: Option<&str>) -> bool {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let mut req = client.head(url);
-    if let Some(r) = referer.filter(|r| !r.is_empty()) {
-        req = req.header(reqwest::header::REFERER, r);
-    }
-    if let Ok(resp) = req.send().await {
-        let ct = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_lowercase();
-        return ct.starts_with("image/")
-            || ct.starts_with("video/")
-            || ct.starts_with("audio/")
-            || ct.starts_with("application/octet-stream");
-    }
-    false
-}
-
-/// Which engine handles a URL: direct files → aria2 (fast, resumable, correct
-/// naming); pages/streams → yt-dlp (1800+ extractors + muxing).
-#[derive(Debug, PartialEq, Clone, Copy)]
-enum Route {
-    Aria2,
-    Ytdlp,
-}
-
-/// A routing decision plus any content-type learned while probing (used to give an
-/// extensionless direct file a proper name).
-struct Routing {
-    route: Route,
-    ctype: Option<String>,
-}
-impl Routing {
-    fn just(route: Route) -> Self {
-        Routing { route, ctype: None }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MediaCandidate {
@@ -2506,68 +2468,6 @@ fn media_candidates(value: &Value) -> Result<Vec<MediaCandidate>, String> {
     } else {
         Ok(candidates)
     }
-}
-
-fn route_from_media_evidence(kind: &str, content_type: Option<&str>) -> Option<Route> {
-    let content_type = content_type.unwrap_or("").to_lowercase();
-    if kind == "manifest"
-        || kind == "stream"
-        || content_type.contains("mpegurl")
-        || content_type.contains("dash+xml")
-    {
-        return Some(Route::Ytdlp);
-    }
-    if content_type.starts_with("video/") || content_type.starts_with("audio/") {
-        return Some(Route::Aria2);
-    }
-    None
-}
-
-fn is_torrent_like(url: &str) -> bool {
-    url.starts_with("magnet:")
-        || url
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .to_lowercase()
-            .ends_with(".torrent")
-}
-
-fn is_stream_manifest(url: &str) -> bool {
-    let p = url.split(['?', '#']).next().unwrap_or(url).to_lowercase();
-    p.ends_with(".m3u8") || p.ends_with(".mpd") || p.ends_with(".f4m") || p.ends_with(".ism")
-}
-
-/// Hosts that provide a soft yt-dlp fallback hint after stronger evidence and probing.
-fn is_known_ytdlp_host(url: &str) -> bool {
-    let host = host_of(url).to_lowercase();
-    const SITES: &[&str] = &[
-        "youtube.com",
-        "youtube-nocookie.com",
-        "youtu.be",
-        "vimeo.com",
-        "dailymotion.com",
-        "tiktok.com",
-        "instagram.com",
-        "twitter.com",
-        "x.com",
-        "facebook.com",
-        "fb.watch",
-        "twitch.tv",
-        "soundcloud.com",
-        "bandcamp.com",
-        "reddit.com",
-        "streamable.com",
-        "bilibili.com",
-        "nicovideo.jp",
-        "ok.ru",
-        "rutube.ru",
-        "vk.com",
-        "odysee.com",
-    ];
-    SITES
-        .iter()
-        .any(|s| host == *s || host.ends_with(&format!(".{s}")))
 }
 
 fn browser_import_path_allowed(source: &std::path::Path, downloads: &std::path::Path) -> bool {
@@ -2722,111 +2622,6 @@ fn import_browser_file(
     unreserve(&destination.display().to_string());
     notify("✓ Imported browser download", &output_name);
     Ok(gid)
-}
-
-/// HEAD (or a ranged GET when HEAD is refused) the URL and classify it by
-/// content-type. Returns (engine, content-type); None when there's nothing to go on.
-async fn head_classify(url: &str, referer: Option<&str>) -> Option<(Route, String)> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .ok()?;
-    let mut hb = client.head(url);
-    if let Some(rf) = referer.filter(|r| !r.is_empty()) {
-        hb = hb.header(reqwest::header::REFERER, rf);
-    }
-    let mut resp = hb.send().await.ok()?;
-    if matches!(resp.status().as_u16(), 403 | 405 | 501) {
-        // Server refuses HEAD — peek with a 1-byte ranged GET.
-        let mut gb = client.get(url).header(reqwest::header::RANGE, "bytes=0-0");
-        if let Some(rf) = referer.filter(|r| !r.is_empty()) {
-            gb = gb.header(reqwest::header::REFERER, rf);
-        }
-        if let Ok(r) = gb.send().await {
-            resp = r;
-        }
-    }
-    let ct = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_lowercase();
-    // An explicit attachment is a download whatever the type says.
-    let attach = resp
-        .headers()
-        .get(reqwest::header::CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_lowercase().contains("attachment"))
-        .unwrap_or(false);
-    if attach {
-        return Some((Route::Aria2, ct));
-    }
-    if ct.contains("mpegurl") || ct.contains("dash+xml") {
-        return Some((Route::Ytdlp, ct));
-    }
-    if ct.starts_with("image/")
-        || ct.starts_with("video/")
-        || ct.starts_with("audio/")
-        || ct.starts_with("application/octet-stream")
-    {
-        return Some((Route::Aria2, ct));
-    }
-    if ct.starts_with("text/html") || ct.contains("xhtml") {
-        return Some((Route::Ytdlp, ct));
-    }
-    None
-}
-
-/// Pick the download engine by evidence: cheap URL/context signals first, then a
-/// content-type probe for anything ambiguous — instead of defaulting to yt-dlp.
-async fn decide_route(
-    url: &str,
-    kind: &str,
-    elem: Option<&str>,
-    has_stream: bool,
-    content_type: Option<&str>,
-    referer: Option<&str>,
-) -> Routing {
-    if is_torrent_like(url) {
-        return Routing::just(Route::Aria2);
-    }
-    if is_stream_manifest(url) {
-        return Routing::just(Route::Ytdlp);
-    }
-    if let Some(route) = route_from_media_evidence(kind, content_type) {
-        return Routing {
-            route,
-            ctype: content_type.map(str::to_string),
-        };
-    }
-    if is_direct_file_url(url) {
-        return Routing::just(Route::Aria2);
-    }
-    match elem {
-        Some("img") | Some("image") => return Routing::just(Route::Aria2),
-        Some("video-mse") | Some("audio-mse") => return Routing::just(Route::Ytdlp),
-        _ => {}
-    }
-    if has_stream || kind == "stream" {
-        return Routing::just(Route::Ytdlp);
-    }
-    let site_hint = is_known_ytdlp_host(url);
-    let default = if kind == "page" || kind == "site" || (kind.is_empty() && site_hint) {
-        Route::Ytdlp
-    } else {
-        Route::Aria2
-    };
-    if !url.starts_with("http") {
-        return Routing::just(default);
-    }
-    match head_classify(url, referer).await {
-        Some((route, ct)) => Routing {
-            route,
-            ctype: Some(ct),
-        },
-        None => Routing::just(default),
-    }
 }
 
 fn site_jobs() -> &'static Mutex<Vec<Value>> {
@@ -3479,21 +3274,6 @@ fn unwrap_media_url(url: &str) -> String {
         }
     }
     url.to_string()
-}
-
-/// True if the URL points straight at a downloadable file (video or image).
-fn is_direct_file_url(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url).to_lowercase();
-    [
-        ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".m4a", ".mp3", ".aac", ".flac", ".ogg", ".wav",
-        ".opus", ".ts", ".gif", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".svg",
-    ]
-    .iter()
-    .any(|e| path.ends_with(e))
-}
-
-fn should_shortcut_site_to_direct(url: &str, force_ytdlp: bool) -> bool {
-    !force_ytdlp && is_direct_file_url(url)
 }
 
 fn retryable_media_transport_error(message: &str) -> bool {
@@ -9792,13 +9572,6 @@ fn strip_tags(s: &str) -> String {
         .chars()
         .take(80)
         .collect()
-}
-
-fn host_of(url: &str) -> String {
-    reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_string()))
-        .unwrap_or_default()
 }
 
 fn registrable(host: &str) -> String {
