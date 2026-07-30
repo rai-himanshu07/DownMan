@@ -68,9 +68,8 @@ use download_files::{
     rename_file, retry_filename,
 };
 use download_meta::{
-    DirectMediaRetryContext, DlMeta, attach_direct_media_retry_context, attach_profile_snapshot,
-    dl_meta, get_dl_meta, load_dl_meta, mark_download_added, record_source_edit, save_dl_meta,
-    set_dl_meta,
+    DlMeta, attach_profile_snapshot, dl_meta, get_dl_meta, load_dl_meta, mark_download_added,
+    record_source_edit, save_dl_meta, set_dl_meta,
 };
 #[cfg(test)]
 use download_queues::normalize_queue_memberships;
@@ -94,7 +93,7 @@ use history::{
 };
 use media_jobs::{
     MediaErrorBuffer, SiteCommandSpec, build_site_download_command, consume_site_stdout,
-    spawn_site_stderr_reader,
+    spawn_site_stderr_reader, start_direct_media as start_direct_media_job,
 };
 #[cfg(test)]
 use media_progress::{
@@ -822,19 +821,6 @@ fn transfer_job_metadata(old_gid: &str, new_gid: &str) {
     if changed {
         save_dl_meta();
     }
-}
-
-fn attach_direct_media_retry(gid: &str, options: &MediaDownloadOptions) {
-    attach_direct_media_retry_context(
-        gid,
-        DirectMediaRetryContext {
-            format: options.format.clone(),
-            referer: options.referer.clone(),
-            cookies_browser: options.cookies.clone(),
-            subs: options.subs,
-            sponsorblock: options.sponsorblock,
-        },
-    );
 }
 
 fn direct_media_retry_options(gid: &str, task: &Value) -> Option<MediaDownloadOptions> {
@@ -2003,67 +1989,12 @@ fn start_direct_media(
     options: &MediaDownloadOptions,
     routing: &Routing,
 ) -> Result<String, String> {
-    let fname = options
-        .out_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            filename_with_ext(
-                &candidate.url,
-                routing
-                    .ctype
-                    .as_deref()
-                    .or(candidate.content_type.as_deref()),
-            )
-        });
-    let default_dir = if ORGANIZE.load(Ordering::Relaxed) {
-        category_of(&fname).1
-    } else {
-        download_dir()
-    };
-    let tdir = options
-        .out_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| media_policy::output_dir(&options.profile, &default_dir));
-    std::fs::create_dir_all(&tdir).ok();
-    let out = unique_out(&tdir, &fname);
-    let mut aria_options = serde_json::Map::new();
-    aria_options.insert("dir".into(), json!(tdir.display().to_string()));
-    aria_options.insert("out".into(), json!(out));
-    media_policy::apply_aria2_options(&options.profile, &mut aria_options, &tdir);
-    if let Some(referer) = options.referer.as_deref().filter(|s| !s.is_empty()) {
-        aria_options.insert("referer".into(), json!(referer));
-    }
-    if options.paused {
-        aria_options.insert("pause".into(), json!("true"));
-    }
-    let url = candidate.url.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = tauri::async_runtime::block_on(async move {
-            let aria = ARIA2.get().ok_or_else(|| "aria2 not started".to_string())?;
-            aria.add_uri(vec![url], Value::Object(aria_options))
-                .await
-                .map_err(|e| e.to_string())
-        });
-        let _ = tx.send(result);
-    });
-    let gid = rx
-        .recv()
-        .unwrap_or_else(|_| Err("aria2 add failed".into()))?;
-    mark_download_added(&gid);
-    attach_profile_snapshot(&gid, &options.profile);
-    attach_direct_media_retry(&gid, options);
-    assign_profile_queue(&candidate.url, &options.profile);
-    if let Ok(mut no_move) = no_organize().lock() {
-        no_move.insert(gid.clone());
-    }
-    Ok(gid)
+    start_direct_media_job(
+        candidate,
+        options,
+        routing,
+        ORGANIZE.load(Ordering::Relaxed),
+    )
 }
 
 fn start_media_candidates(

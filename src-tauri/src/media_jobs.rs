@@ -1,12 +1,25 @@
 use crate::{
+    aria2::ARIA2,
+    download_categories::category_of,
+    download_files::no_organize,
+    download_meta::{
+        DirectMediaRetryContext, attach_direct_media_retry_context, attach_profile_snapshot,
+        mark_download_added,
+    },
+    download_queues::assign_profile_queue,
+    file_naming::unique_out,
     media_policy,
     media_progress::{
         FfmpegProgressRecord, MediaPayloadIssue, YtdlpProgressState, accumulate_ytdlp_progress,
         consume_ffmpeg_progress_line, downloaded_media_payload_issue, progress_number,
     },
+    media_routing::{MediaCandidate, MediaDownloadOptions},
     profiles::DownloadProfile,
+    routing::Routing,
     scheduler,
+    settings::download_dir,
     site_jobs::update_site_job,
+    url_utils::filename_with_ext,
 };
 use serde_json::json;
 use std::{
@@ -288,4 +301,86 @@ pub(crate) fn consume_site_stdout(
         }
     }
     invalid_output
+}
+
+pub(crate) fn start_direct_media(
+    candidate: &MediaCandidate,
+    options: &MediaDownloadOptions,
+    routing: &Routing,
+    organize: bool,
+) -> Result<String, String> {
+    let filename = options
+        .out_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            filename_with_ext(
+                &candidate.url,
+                routing
+                    .ctype
+                    .as_deref()
+                    .or(candidate.content_type.as_deref()),
+            )
+        });
+    let default_dir = if organize {
+        category_of(&filename).1
+    } else {
+        download_dir()
+    };
+    let destination_dir = options
+        .out_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| media_policy::output_dir(&options.profile, &default_dir));
+    std::fs::create_dir_all(&destination_dir).ok();
+    let output_name = unique_out(&destination_dir, &filename);
+    let mut aria_options = serde_json::Map::new();
+    aria_options.insert("dir".into(), json!(destination_dir.display().to_string()));
+    aria_options.insert("out".into(), json!(output_name));
+    media_policy::apply_aria2_options(&options.profile, &mut aria_options, &destination_dir);
+    if let Some(referer) = options
+        .referer
+        .as_deref()
+        .filter(|referer| !referer.is_empty())
+    {
+        aria_options.insert("referer".into(), json!(referer));
+    }
+    if options.paused {
+        aria_options.insert("pause".into(), json!("true"));
+    }
+    let url = candidate.url.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = tauri::async_runtime::block_on(async move {
+            let aria = ARIA2.get().ok_or_else(|| "aria2 not started".to_string())?;
+            aria.add_uri(vec![url], serde_json::Value::Object(aria_options))
+                .await
+                .map_err(|error| error.to_string())
+        });
+        let _ = sender.send(result);
+    });
+    let gid = receiver
+        .recv()
+        .unwrap_or_else(|_| Err("aria2 add failed".into()))?;
+    mark_download_added(&gid);
+    attach_profile_snapshot(&gid, &options.profile);
+    attach_direct_media_retry_context(
+        &gid,
+        DirectMediaRetryContext {
+            format: options.format.clone(),
+            referer: options.referer.clone(),
+            cookies_browser: options.cookies.clone(),
+            subs: options.subs,
+            sponsorblock: options.sponsorblock,
+        },
+    );
+    assign_profile_queue(&candidate.url, &options.profile);
+    if let Ok(mut explicit_destinations) = no_organize().lock() {
+        explicit_destinations.insert(gid.clone());
+    }
+    Ok(gid)
 }
