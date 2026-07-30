@@ -3,11 +3,19 @@ use crate::{
     history::{history_path, update_history},
     url_utils::url_filename,
 };
+use once_cell::sync::OnceCell;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
+
+static NO_ORGANIZE: OnceCell<Mutex<HashSet<String>>> = OnceCell::new();
+
+pub(crate) fn no_organize() -> &'static Mutex<HashSet<String>> {
+    NO_ORGANIZE.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 pub(crate) fn organize_file(path: &str) -> Result<String, String> {
     let source = PathBuf::from(path);

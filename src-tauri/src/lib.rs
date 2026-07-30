@@ -40,19 +40,22 @@ use browser_import::{
 use browser_rules::default_rules;
 use browser_rules::{get_rules, load_rules, rules, save_rules, set_rules};
 #[cfg(test)]
-use browser_takeover::{BrowserReplayRequest, BrowserRequestHeader, BrowserResponseEvidence};
 use browser_takeover::{
-    BrowserTakeoverRequest, TakeoverClaimState, TakeoverResponseMeta, cancel_takeover_claim,
-    record_takeover_diagnostic, send_takeover_request, takeover_claim_json, takeover_claim_status,
-    takeover_claims, takeover_diagnostics, validate_resume_response, validate_takeover_prefix,
-    validate_takeover_request, validate_takeover_response, wait_for_takeover_cancellation,
+    AuthTransferControl, BrowserReplayRequest, BrowserRequestHeader, BrowserResponseEvidence,
+    validate_takeover_prefix, validate_takeover_request,
+};
+use browser_takeover::{
+    BrowserTakeoverRequest, TakeoverClaimState, auth_transfers, cancel_takeover_claim,
+    pending_auth_transfers, prepare_authenticated_takeover, queue_authenticated_confirmation,
+    record_takeover_diagnostic, start_prepared_authenticated_transfer, takeover_claim_json,
+    takeover_claim_status, takeover_claims, takeover_diagnostics,
 };
 #[cfg(test)]
 use download_categories::{category_auto_capture_additions, default_categories};
 use download_categories::{category_of, get_categories, load_categories, set_categories};
 use download_files::{
-    clear_download_cache, delete_task_files, is_gone, move_file, organize_file, rename_file,
-    retry_filename,
+    clear_download_cache, delete_task_files, is_gone, move_file, no_organize, organize_file,
+    rename_file, retry_filename,
 };
 use download_meta::{
     DirectMediaRetryContext, DlMeta, attach_direct_media_retry_context, attach_profile_snapshot,
@@ -106,7 +109,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use task_utils::{is_superseded, task_name, url_of_task};
 use tauri::Manager;
-use tokio::io::AsyncWriteExt;
 use trackers::{
     add_trackers, fetch_and_apply_trackers, get_trackers, load_trackers, set_trackers,
     update_trackers,
@@ -116,14 +118,9 @@ use url_utils::{
 };
 
 static ARIA2: OnceCell<Aria2> = OnceCell::new();
-static AUTH_TRANSFERS: OnceCell<Mutex<HashMap<String, AuthTransferControl>>> = OnceCell::new();
-static PENDING_AUTH_TRANSFERS: OnceCell<Mutex<HashMap<String, PreparedAuthenticatedTransfer>>> =
-    OnceCell::new();
 /// Process groups for legacy ffmpeg HLS downloads, so Quit cannot orphan them.
 static AUX_PROCESSES: OnceCell<Mutex<HashSet<u32>>> = OnceCell::new();
 static APP: OnceCell<tauri::AppHandle> = OnceCell::new();
-/// gids the user gave an explicit save folder — skip auto-organize for them.
-static NO_ORGANIZE: OnceCell<Mutex<HashSet<String>>> = OnceCell::new();
 /// Show the confirmation dialog for browser downloads (default on).
 static ASK_BEFORE: AtomicBool = AtomicBool::new(true);
 /// Auto-sort finished files into category subfolders (synced from the UI).
@@ -427,10 +424,6 @@ async fn reset_lifetime_stats() -> Value {
         collect_completed_gids(&jobs, &mut known_completed);
     }
     reset_lifetime_stats_state(known_completed)
-}
-
-fn no_organize() -> &'static Mutex<HashSet<String>> {
-    NO_ORGANIZE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 /// Apply each queue's rules: pause a stopped queue's members, cap concurrency and
@@ -4138,394 +4131,25 @@ const BRIDGE_PROTOCOL_VERSION: u32 = 3;
 const BRIDGE_PAIRING_WINDOW_MS: u64 = 60_000;
 static BRIDGE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Clone)]
-struct AuthTransferControl {
-    cancelled: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
-}
-
-struct AuthenticatedTransfer {
-    gid: String,
-    client: reqwest::Client,
-    url: String,
-    headers: reqwest::header::HeaderMap,
-    meta: TakeoverResponseMeta,
-    completed: u64,
-    response: reqwest::Response,
-    file: tokio::fs::File,
-    temp_path: std::path::PathBuf,
-    final_path: std::path::PathBuf,
-    control: AuthTransferControl,
-}
-
-struct PreparedAuthenticatedTransfer {
-    client: reqwest::Client,
-    url: String,
-    headers: reqwest::header::HeaderMap,
-    meta: TakeoverResponseMeta,
-    initial_bytes: Vec<u8>,
-    response: reqwest::Response,
-}
-
-fn auth_transfers() -> &'static Mutex<HashMap<String, AuthTransferControl>> {
-    AUTH_TRANSFERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn pending_auth_transfers() -> &'static Mutex<HashMap<String, PreparedAuthenticatedTransfer>> {
-    PENDING_AUTH_TRANSFERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-impl AuthenticatedTransfer {
-    async fn stream_body(&mut self) -> Result<u64, String> {
-        let mut retry_count = 0u32;
-        let mut sample_at = Instant::now();
-        let mut sample_bytes = self.completed;
-        loop {
-            while self.control.paused.load(Ordering::Relaxed) {
-                if self.control.cancelled.load(Ordering::Relaxed) {
-                    return Err("cancelled".into());
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            if self.control.cancelled.load(Ordering::Relaxed) {
-                return Err("cancelled".into());
-            }
-            match self.response.chunk().await {
-                Ok(Some(chunk)) => {
-                    if self.meta.total > 0
-                        && self.completed.saturating_add(chunk.len() as u64) > self.meta.total
-                    {
-                        return Err("authenticated response exceeded its declared size".into());
-                    }
-                    self.file
-                        .write_all(&chunk)
-                        .await
-                        .map_err(|_| "could not write authenticated download".to_string())?;
-                    self.completed = self.completed.saturating_add(chunk.len() as u64);
-                    let elapsed = sample_at.elapsed();
-                    if elapsed >= Duration::from_millis(400)
-                        || (self.meta.total > 0 && self.completed == self.meta.total)
-                    {
-                        let speed = ((self.completed.saturating_sub(sample_bytes)) as f64
-                            / elapsed.as_secs_f64().max(0.001))
-                            as u64;
-                        update_site_job(&self.gid, |job| {
-                            job["completedLength"] = json!(self.completed.to_string());
-                            job["downloadSpeed"] = json!(speed.to_string());
-                        });
-                        sample_at = Instant::now();
-                        sample_bytes = self.completed;
-                    }
-                }
-                Ok(None) if self.meta.total == 0 || self.completed == self.meta.total => {
-                    return Ok(self.completed);
-                }
-                Ok(None) | Err(_) => {
-                    if !self.meta.resumable
-                        || self.meta.total == 0
-                        || self.completed == 0
-                        || self.completed >= self.meta.total
-                        || retry_count >= 3
-                    {
-                        return Err("native authenticated transfer was interrupted".into());
-                    }
-                    retry_count += 1;
-                    tokio::time::sleep(Duration::from_millis(250 * (1 << (retry_count - 1)))).await;
-                    let resumed = send_takeover_request(
-                        &self.client,
-                        &self.url,
-                        &self.headers,
-                        Some(self.completed),
-                        &self.meta.etag,
-                    )
-                    .await?;
-                    validate_resume_response(
-                        &resumed,
-                        self.completed,
-                        self.meta.total,
-                        &self.meta.etag,
-                    )?;
-                    self.response = resumed;
-                }
-            }
-        }
-    }
-
-    async fn run(mut self) {
-        let result = self.stream_body().await;
-        let flush_result = self.file.flush().await;
-        let Self {
-            gid,
-            meta,
-            file,
-            temp_path,
-            final_path,
-            ..
-        } = self;
-        drop(file);
-        if let Ok(mut transfers) = auth_transfers().lock() {
-            transfers.remove(&gid);
-        }
-        match result {
-            Ok(completed)
-                if flush_result.is_ok() && (meta.total == 0 || completed == meta.total) =>
-            {
-                if std::fs::hard_link(&temp_path, &final_path).is_ok() {
-                    let _ = std::fs::remove_file(&temp_path);
-                    update_site_job(&gid, |job| {
-                        job["status"] = json!("complete");
-                        job["totalLength"] = json!(completed.to_string());
-                        job["completedLength"] = json!(completed.to_string());
-                        job["downloadSpeed"] = json!("0");
-                        job["files"][0]["path"] = json!(final_path.display().to_string());
-                        job["files"][0]["length"] = json!(completed.to_string());
-                    });
-                } else {
-                    let _ = std::fs::remove_file(&temp_path);
-                    update_site_job(&gid, |job| {
-                        job["status"] = json!("error");
-                        job["downloadSpeed"] = json!("0");
-                        job["errorMessage"] = json!("could not finalize authenticated download");
-                    });
-                }
-            }
-            Err(error) if error == "cancelled" => {
-                let _ = std::fs::remove_file(&temp_path);
-            }
-            Err(error) => {
-                let _ = std::fs::remove_file(&temp_path);
-                update_site_job(&gid, |job| {
-                    job["status"] = json!("error");
-                    job["downloadSpeed"] = json!("0");
-                    job["errorMessage"] = json!(error);
-                });
-            }
-            Ok(_) => {
-                let _ = std::fs::remove_file(&temp_path);
-                update_site_job(&gid, |job| {
-                    job["status"] = json!("error");
-                    job["downloadSpeed"] = json!("0");
-                    job["errorMessage"] = json!("authenticated download was incomplete");
-                });
-            }
-        }
-        unreserve(&final_path.display().to_string());
-    }
-}
-
-async fn start_prepared_authenticated_transfer(
-    prepared: PreparedAuthenticatedTransfer,
-    requested_dir: Option<&str>,
-    requested_name: Option<&str>,
-    paused: bool,
-) -> Result<String, String> {
-    let PreparedAuthenticatedTransfer {
-        client,
-        url,
-        headers,
-        meta,
-        initial_bytes,
-        response,
-    } = prepared;
-    let output_name = requested_name
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(|name| output_filename_with_content_type(name, Some(&meta.content_type)))
-        .unwrap_or_else(|| meta.filename.clone());
-    let destination_dir = requested_dir
-        .map(str::trim)
-        .filter(|dir| !dir.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            if ORGANIZE.load(Ordering::Relaxed) {
-                category_of(&output_name).1
-            } else {
-                download_dir()
-            }
-        });
-    std::fs::create_dir_all(&destination_dir)
-        .map_err(|_| "could not create authenticated download folder".to_string())?;
-    let output_name = unique_out(&destination_dir, &output_name);
-    let final_path = destination_dir.join(&output_name);
-    let temp_path = std::path::PathBuf::from(format!("{}.dm-auth", final_path.display()));
-    let mut file = match tokio::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp_path)
-        .await
-    {
-        Ok(file) => file,
-        Err(_) => {
-            unreserve(&final_path.display().to_string());
-            return Err("could not allocate authenticated download output".into());
-        }
-    };
-    if file.write_all(&initial_bytes).await.is_err() || file.flush().await.is_err() {
-        drop(file);
-        let _ = std::fs::remove_file(&temp_path);
-        unreserve(&final_path.display().to_string());
-        return Err("could not write authenticated download".into());
-    }
-    let gid = format!("site-auth-{}", now_ms());
-    let control = AuthTransferControl {
-        cancelled: Arc::new(AtomicBool::new(false)),
-        paused: Arc::new(AtomicBool::new(paused)),
-    };
-    let job = json!({
-        "gid": gid,
-        "status": if paused { "paused" } else { "active" },
-        "addedAt": now_ms() as u64,
-        "totalLength": meta.total.to_string(),
-        "completedLength": initial_bytes.len().to_string(),
-        "downloadSpeed": "0",
-        "uploadSpeed": "0",
-        "connections": "1",
-        "dir": destination_dir.display().to_string(),
-        "files": [{
-            "path": final_path.display().to_string(),
-            "length": meta.total.to_string(),
-            "uris": [{ "uri": url }]
-        }],
-        "dmKind": "browser-auth",
-        "dmTitle": output_name,
-        "dmTotalEstimated": false
-    });
-    let registered = auth_transfers()
-        .lock()
-        .map_err(|_| "authenticated transfer registry is unavailable".to_string())
-        .and_then(|mut transfers| {
-            let mut jobs = site_jobs()
-                .lock()
-                .map_err(|_| "download list is unavailable".to_string())?;
-            transfers.insert(gid.clone(), control.clone());
-            jobs.push(job);
-            Ok(())
-        });
-    if let Err(error) = registered {
-        drop(file);
-        let _ = std::fs::remove_file(&temp_path);
-        unreserve(&final_path.display().to_string());
-        return Err(error);
-    }
-    mark_download_added(&gid);
-    if requested_dir.is_some()
-        && let Ok(mut no_move) = no_organize().lock()
-    {
-        no_move.insert(gid.clone());
-    }
-    let worker_gid = gid.clone();
-    tauri::async_runtime::spawn(
-        AuthenticatedTransfer {
-            gid: worker_gid,
-            client,
-            url,
-            headers,
-            meta,
-            completed: initial_bytes.len() as u64,
-            response,
-            file,
-            temp_path,
-            final_path,
-            control,
-        }
-        .run(),
-    );
-    Ok(gid)
-}
-
-fn queue_authenticated_confirmation(
-    prepared: PreparedAuthenticatedTransfer,
-) -> Result<String, String> {
-    let id = format!("pend-auth-{}", now_ms());
-    let filename = prepared.meta.filename.clone();
-    let size = prepared.meta.total;
-    let category = category_of(&filename).0;
-    let source_url = prepared.url.clone();
-    pending_auth_transfers()
-        .lock()
-        .map_err(|_| "authenticated confirmation registry is unavailable".to_string())?
-        .insert(id.clone(), prepared);
-    let pending_item = json!({
-        "id": id,
-        "url": source_url,
-        "kind": "browser-auth",
-        "filename": filename,
-        "size": size.to_string(),
-        "category": category,
-        "status": "ready",
-        "forcePrompt": true
-    });
-    if let Err(error) = pending()
-        .lock()
-        .map_err(|_| "download confirmation list is unavailable".to_string())
-        .map(|mut items| items.push(pending_item))
-    {
-        if let Ok(mut transfers) = pending_auth_transfers().lock() {
-            transfers.remove(&id);
-        }
-        return Err(error);
-    }
-    notify("DownMan — confirm authenticated download", &filename);
-    focus_main();
-    Ok(id)
-}
-
 async fn start_authenticated_takeover(
     request: BrowserTakeoverRequest,
     negotiation_cancelled: Arc<AtomicBool>,
 ) -> Result<String, String> {
-    let headers = validate_takeover_request(&request)?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(12))
-        .read_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| "native authenticated client is unavailable".to_string())?;
-    let mut response = tokio::select! {
-        result = send_takeover_request(&client, &request.url, &headers, None, "") => result?,
-        _ = wait_for_takeover_cancellation(&negotiation_cancelled) => {
-            return Err("browser takeover was cancelled".into());
-        }
-    };
-    let meta = validate_takeover_response(&response, &request)?;
-    let mut initial_bytes = Vec::new();
-    while initial_bytes.len() < 8192
-        && (meta.total == 0 || (initial_bytes.len() as u64) < meta.total)
-    {
-        let chunk = tokio::select! {
-            result = response.chunk() => result
-                .map_err(|_| "native authenticated response could not be read".to_string())?,
-            _ = wait_for_takeover_cancellation(&negotiation_cancelled) => {
-                return Err("browser takeover was cancelled".into());
-            }
-        };
-        let Some(chunk) = chunk else {
-            if meta.total == 0 && !initial_bytes.is_empty() {
-                break;
-            }
-            return Err("authenticated response ended before its declared size".into());
-        };
-        initial_bytes.extend_from_slice(&chunk);
-    }
-    validate_takeover_prefix(&initial_bytes, &meta.filename, &meta.content_type)?;
-    if meta.total > 0 && initial_bytes.len() as u64 > meta.total {
-        return Err("authenticated response exceeded its declared size".into());
-    }
-    if negotiation_cancelled.load(Ordering::Relaxed) {
-        return Err("browser takeover was cancelled".into());
-    }
-    let prepared = PreparedAuthenticatedTransfer {
-        client,
-        url: request.url,
-        headers,
-        meta,
-        initial_bytes,
-        response,
-    };
+    let prepared = prepare_authenticated_takeover(request, negotiation_cancelled).await?;
     if ASK_BEFORE.load(Ordering::Relaxed) {
-        queue_authenticated_confirmation(prepared)
+        let (id, filename) = queue_authenticated_confirmation(prepared)?;
+        notify("DownMan — confirm authenticated download", &filename);
+        focus_main();
+        Ok(id)
     } else {
-        start_prepared_authenticated_transfer(prepared, None, None, false).await
+        start_prepared_authenticated_transfer(
+            prepared,
+            None,
+            None,
+            false,
+            ORGANIZE.load(Ordering::Relaxed),
+        )
+        .await
     }
 }
 
@@ -6515,6 +6139,7 @@ async fn confirm_pending_authenticated(
             Some(filename.as_str())
         },
         paused,
+        ORGANIZE.load(Ordering::Relaxed),
     )
     .await
 }
