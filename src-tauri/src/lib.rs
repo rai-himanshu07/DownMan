@@ -28,6 +28,7 @@ mod state_db;
 mod subscriptions;
 mod task_utils;
 mod trackers;
+mod updater;
 mod url_utils;
 
 use aria2::{ARIA2, Aria2, Snapshot};
@@ -127,7 +128,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use task_utils::{is_superseded, task_name, url_of_task};
@@ -136,6 +137,13 @@ use trackers::{
     add_trackers, fetch_and_apply_trackers, get_trackers, load_trackers, set_trackers,
     update_trackers,
 };
+use updater::{
+    app_update_check, js_runtime_status, load_app_update_state,
+    load_ytdlp_config as load_ytdlp_cfg, set_ytdlp_auto_update,
+    start_app_update_check as start_app_update_check_worker, update_ytdlp, ytdlp_auto_update,
+};
+#[cfg(test)]
+use updater::{version_is_newer, version_triplet};
 use url_utils::{
     cd_filename, ext_for_ctype, filename_with_ext, host_of, percent_decode, url_filename,
 };
@@ -156,10 +164,6 @@ static AUTO_EXTRACT: AtomicBool = AtomicBool::new(false);
 /// Remote web UI (LAN control surface) — token-protected, off by default.
 static REMOTE_ENABLED: AtomicBool = AtomicBool::new(false);
 static REMOTE_STARTED: AtomicBool = AtomicBool::new(false);
-/// Auto-refresh yt-dlp on our own schedule (default on) + last check (unix secs).
-static YTDLP_AUTO: AtomicBool = AtomicBool::new(true);
-static YTDLP_LAST_CHECK: AtomicU64 = AtomicU64::new(0);
-static APP_LAST_CHECK: AtomicU64 = AtomicU64::new(0);
 static REMOTE_TOKEN: OnceCell<String> = OnceCell::new();
 /// URLs whose downloads came from the Site Grabber (kept out of the main lists).
 static GRABBED: OnceCell<Mutex<Value>> = OnceCell::new();
@@ -260,15 +264,6 @@ struct SourceEditPreview {
     can_reuse: bool,
     requires_restart: bool,
     reason: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AppUpdateStatus {
-    current: String,
-    latest: String,
-    available: bool,
-    url: String,
 }
 
 fn strong_etag(value: Option<&reqwest::header::HeaderValue>) -> Option<String> {
@@ -1432,376 +1427,43 @@ fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
-/// User data dir where the in-app updater installs a fresh yt-dlp:
-/// ~/.local/share/DownMan/bin/yt-dlp (writable, unlike the root-owned bundled one).
-fn ytdlp_user_path() -> std::path::PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"))
-        .join("DownMan")
-        .join("bin")
-        .join("yt-dlp")
-}
-
 /// Resolve the yt-dlp binary: env override → user-updated copy → bundled sidecar
 /// (installed as `downman-ytdlp` next to the app binary) → resource dir → dev tree → PATH.
 fn ytdlp_bin() -> String {
-    if let Ok(p) = std::env::var("DOWNMAN_YTDLP") {
-        return p;
-    }
-    // A user-updated copy (via the in-app updater) wins so extractors stay working.
-    let up = ytdlp_user_path();
-    if up.exists() {
-        return up.display().to_string();
-    }
-    // Installed .deb / AppImage: the sidecar sits next to the app binary as downman-ytdlp.
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(d) = exe.parent()
-    {
-        for rel in ["downman-ytdlp", "yt-dlp"] {
-            let p = d.join(rel);
-            if p.exists() {
-                return p.display().to_string();
-            }
-        }
-    }
-    // Some Tauri layouts expose sidecars via the resource dir.
-    if let Some(app) = APP.get()
-        && let Ok(res) = app.path().resource_dir()
-    {
-        for name in ["downman-ytdlp", "yt-dlp"] {
-            let p = res.join(name);
-            if p.exists() {
-                return p.display().to_string();
-            }
-        }
-    }
-    // Dev tree.
-    for c in ["src-tauri/binaries/yt-dlp", "binaries/yt-dlp"] {
-        if std::path::Path::new(c).exists() {
-            return c.to_string();
-        }
-    }
-    "yt-dlp".into()
+    let resource_dir = APP.get().and_then(|app| app.path().resource_dir().ok());
+    updater::resolve_ytdlp(resource_dir.as_deref())
 }
 
 /// PATH augmented with common user binary locations. GUI apps often launch with a
 /// minimal PATH that omits ~/.local/bin, ~/.deno/bin, /usr/local/bin, etc.; passing
 /// this to yt-dlp lets it find a user-installed node/deno JS runtime.
 fn augmented_path() -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Ok(p) = std::env::var("PATH") {
-        parts.push(p);
-    }
-    let home = dirs::home_dir().unwrap_or_default();
-    for extra in [
-        home.join(".local/bin"),
-        home.join(".deno/bin"),
-        home.join("bin"),
-        std::path::PathBuf::from("/usr/local/bin"),
-        std::path::PathBuf::from("/snap/bin"),
-    ] {
-        let s = extra.display().to_string();
-        if !parts.iter().any(|p| p.split(':').any(|seg| seg == s)) {
-            parts.push(s);
-        }
-    }
-    parts.join(":")
-}
-
-fn bin_in_path(name: &str) -> bool {
-    augmented_path()
-        .split(':')
-        .any(|d| !d.is_empty() && std::path::Path::new(d).join(name).exists())
+    updater::augmented_path()
 }
 
 /// A JavaScript runtime yt-dlp can use to solve player signature (nsig)
 /// challenges on some sites. Without one, yt-dlp falls back to limited player
 /// clients and many videos fail or only offer 360p.
 fn js_runtime() -> Option<&'static str> {
-    ["deno", "node", "bun"]
-        .into_iter()
-        .find(|&rt| which(rt).is_some() || bin_in_path(rt))
-        .map(|v| v as _)
-}
-
-/// Which JS runtime yt-dlp will use for signature challenges (or "none").
-#[tauri::command]
-fn js_runtime_status() -> String {
-    js_runtime()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "none".into())
+    updater::js_runtime()
 }
 
 /// Version string of the yt-dlp the app currently resolves ("not found" if none).
 #[tauri::command]
 fn ytdlp_version() -> String {
-    let v = installed_ytdlp_version();
+    let v = updater::installed_ytdlp_version(&ytdlp_bin());
     if v.is_empty() { "not found".into() } else { v }
-}
-
-/// Download the latest yt-dlp standalone binary into the user data dir, verified
-/// against the release's published SHA-256, so extractors keep working between app
-/// releases. Returns the new version string.
-#[tauri::command]
-async fn update_ytdlp() -> Result<String, String> {
-    const BIN_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
-    const SUM_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
-    let bytes = reqwest::get(BIN_URL)
-        .await
-        .map_err(|e| format!("download failed: {e}"))?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .bytes()
-        .await
-        .map_err(|e| e.to_string())?;
-    if bytes.len() < 1_000_000 {
-        return Err("Download looked too small — aborted.".into());
-    }
-    let sums = reqwest::get(SUM_URL)
-        .await
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
-    let expected = sums
-        .lines()
-        .find(|l| l.split_whitespace().nth(1) == Some("yt-dlp_linux"))
-        .and_then(|l| l.split_whitespace().next())
-        .map(|s| s.to_lowercase())
-        .ok_or("Could not find yt-dlp_linux in the published checksums.")?;
-    let dst = ytdlp_user_path();
-    std::fs::create_dir_all(dst.parent().ok_or("bad path")?).map_err(|e| e.to_string())?;
-    let tmp = dst.with_extension("download");
-    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-    let sum_out = Command::new("sha256sum")
-        .arg(&tmp)
-        .output()
-        .map_err(|e| e.to_string())?;
-    let got = String::from_utf8_lossy(&sum_out.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
-    if got != expected {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("Checksum mismatch — download discarded for safety.".into());
-    }
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| e.to_string())?;
-    let ver_out = Command::new(&tmp)
-        .arg("--version")
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !ver_out.status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("The downloaded yt-dlp did not run.".into());
-    }
-    let ver = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
-    std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
-    Ok(ver)
-}
-
-/// Installed yt-dlp version (empty string if none is resolvable/runnable).
-fn installed_ytdlp_version() -> String {
-    Command::new(ytdlp_bin())
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
-}
-
-fn ytdlp_cfg_file() -> std::path::PathBuf {
-    state_dir().join(".downman-ytdlp.json")
-}
-
-fn load_ytdlp_cfg() {
-    if let Ok(s) = std::fs::read_to_string(ytdlp_cfg_file())
-        && let Ok(v) = serde_json::from_str::<Value>(&s)
-    {
-        if let Some(a) = v.get("auto").and_then(|x| x.as_bool()) {
-            YTDLP_AUTO.store(a, Ordering::Relaxed);
-        }
-        if let Some(t) = v.get("last_check").and_then(|x| x.as_u64()) {
-            YTDLP_LAST_CHECK.store(t, Ordering::Relaxed);
-        }
-    }
-}
-
-fn save_ytdlp_cfg() {
-    let v = serde_json::json!({
-        "auto": YTDLP_AUTO.load(Ordering::Relaxed),
-        "last_check": YTDLP_LAST_CHECK.load(Ordering::Relaxed),
-    });
-    let _ = std::fs::write(ytdlp_cfg_file(), v.to_string());
-}
-
-/// Cheaply resolve the latest published yt-dlp version by following the GitHub
-/// "releases/latest" redirect (HEAD only — a few KB, no API rate limit).
-async fn latest_ytdlp_tag() -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("DownMan")
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
-        .head("https://github.com/yt-dlp/yt-dlp/releases/latest")
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    resp.url()
-        .path()
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty() && *s != "latest")
-        .map(|s| s.to_string())
-        .ok_or_else(|| "could not resolve latest yt-dlp tag".into())
-}
-
-fn app_update_file() -> std::path::PathBuf {
-    state_dir().join(".downman-app-update.json")
-}
-
-fn load_app_update_state() {
-    if let Ok(contents) = std::fs::read_to_string(app_update_file())
-        && let Ok(value) = serde_json::from_str::<Value>(&contents)
-        && let Some(last_check) = value.get("last_check").and_then(Value::as_u64)
-    {
-        APP_LAST_CHECK.store(last_check, Ordering::Relaxed);
-    }
-}
-
-fn save_app_update_state(latest: &str) {
-    let value = json!({
-        "last_check": APP_LAST_CHECK.load(Ordering::Relaxed),
-        "latest": latest,
-    });
-    let _ = std::fs::write(app_update_file(), value.to_string());
-}
-
-fn version_triplet(value: &str) -> Option<[u64; 3]> {
-    let core = value.trim().trim_start_matches('v').split('-').next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next().unwrap_or("0").parse().ok()?;
-    let patch = parts.next().unwrap_or("0").parse().ok()?;
-    Some([major, minor, patch])
-}
-
-fn version_is_newer(candidate: &str, current: &str) -> bool {
-    matches!(
-        (version_triplet(candidate), version_triplet(current)),
-        (Some(candidate), Some(current)) if candidate > current
-    )
-}
-
-async fn fetch_app_update() -> Result<AppUpdateStatus, String> {
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    let client = reqwest::Client::builder()
-        .user_agent(format!("DownMan/{current}"))
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|error| error.to_string())?;
-    let response = client
-        .head("https://github.com/rai-himanshu07/DownMan/releases/latest")
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    let url = response.url().to_string();
-    let latest = response
-        .url()
-        .path()
-        .rsplit('/')
-        .next()
-        .filter(|tag| version_triplet(tag).is_some())
-        .ok_or_else(|| "could not resolve the latest DownMan release".to_string())?
-        .trim_start_matches('v')
-        .to_string();
-    Ok(AppUpdateStatus {
-        available: version_is_newer(&latest, &current),
-        current,
-        latest,
-        url,
-    })
-}
-
-#[tauri::command]
-async fn app_update_check() -> Result<AppUpdateStatus, String> {
-    let status = fetch_app_update().await?;
-    APP_LAST_CHECK.store((now_ms() / 1000) as u64, Ordering::Relaxed);
-    save_app_update_state(&status.latest);
-    Ok(status)
-}
-
-fn start_app_update_check() {
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(10));
-        let now = (now_ms() / 1000) as u64;
-        if now.saturating_sub(APP_LAST_CHECK.load(Ordering::Relaxed)) < 24 * 3600 {
-            return;
-        }
-        if let Ok(status) = tauri::async_runtime::block_on(app_update_check())
-            && status.available
-        {
-            notify(
-                "DownMan update available",
-                &format!("Version {} is ready on GitHub Releases.", status.latest),
-            );
-        }
-    });
 }
 
 /// Keep yt-dlp fresh on our own schedule, independent of the distro package:
 /// a cheap tag check throttled to once a day that only downloads when a newer
 /// release exists. On first run with nothing usable, fetches one immediately.
 async fn ytdlp_autoupdate_tick() {
-    if !YTDLP_AUTO.load(Ordering::Relaxed) {
-        return;
-    }
-    let installed = installed_ytdlp_version();
-    let first_time = installed.is_empty() && !ytdlp_user_path().exists();
-    let now = (now_ms() / 1000) as u64;
-    let due = now.saturating_sub(YTDLP_LAST_CHECK.load(Ordering::Relaxed)) >= 24 * 3600;
-    if !first_time && !due {
-        return;
-    }
-    if first_time {
-        // Nothing runnable yet (no user copy, no system yt-dlp): grab one now.
-        if let Ok(v) = update_ytdlp().await {
-            eprintln!("DownMan: installed yt-dlp {v}");
-            YTDLP_LAST_CHECK.store(now, Ordering::Relaxed);
-            save_ytdlp_cfg();
-        }
-        return;
-    }
-    match latest_ytdlp_tag().await {
-        Ok(tag) => {
-            if !installed.is_empty() && installed != tag {
-                match update_ytdlp().await {
-                    Ok(v) => eprintln!("DownMan: updated yt-dlp {installed} -> {v}"),
-                    Err(e) => eprintln!("DownMan: yt-dlp update failed ({e})"),
-                }
-            }
-            YTDLP_LAST_CHECK.store(now, Ordering::Relaxed);
-            save_ytdlp_cfg();
-        }
-        Err(e) => eprintln!("DownMan: yt-dlp version check skipped ({e})"),
-    }
+    updater::ytdlp_autoupdate_tick(&ytdlp_bin()).await;
 }
 
-/// Whether DownMan auto-refreshes yt-dlp (default on).
-#[tauri::command]
-fn ytdlp_auto_update() -> bool {
-    YTDLP_AUTO.load(Ordering::Relaxed)
-}
-
-/// Toggle the daily yt-dlp auto-refresh.
-#[tauri::command]
-fn set_ytdlp_auto_update(enable: bool) {
-    YTDLP_AUTO.store(enable, Ordering::Relaxed);
-    save_ytdlp_cfg();
+fn start_app_update_check() {
+    start_app_update_check_worker(notify);
 }
 
 #[cfg(test)]
