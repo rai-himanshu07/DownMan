@@ -4,31 +4,72 @@ use crate::{
     download_files::no_organize,
     download_meta::{
         DirectMediaRetryContext, attach_direct_media_retry_context, attach_profile_snapshot,
-        mark_download_added,
+        dl_meta, mark_download_added,
     },
     download_queues::assign_profile_queue,
-    file_naming::unique_out,
+    file_naming::{unique_out, unreserve},
     media_policy,
     media_progress::{
         FfmpegProgressRecord, MediaPayloadIssue, YtdlpProgressState, accumulate_ytdlp_progress,
         consume_ffmpeg_progress_line, downloaded_media_payload_issue, progress_number,
+        unique_ytdlp_stem,
     },
-    media_routing::{MediaCandidate, MediaDownloadOptions, decide_media_route},
+    media_routing::{
+        MediaCandidate, MediaDownloadOptions, decide_media_route, retryable_media_transport_error,
+        unwrap_media_url,
+    },
     profiles::DownloadProfile,
-    routing::{Route, Routing},
+    routing::{Route, Routing, is_direct_file_url, should_shortcut_site_to_direct, url_is_media},
     scheduler,
     settings::download_dir,
-    site_jobs::update_site_job,
+    site_jobs::{site_cancelled, site_jobs, site_processes, update_site_job},
     url_utils::filename_with_ext,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     os::unix::process::CommandExt,
-    process::{ChildStderr, ChildStdout, Command, Stdio},
+    process::{Child, ChildStderr, ChildStdout, Command, Stdio},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+#[derive(Clone)]
+pub(crate) struct MediaRuntime {
+    binary: String,
+    augmented_path: String,
+    js_runtime: Option<String>,
+    organize: bool,
+    notify: fn(&str, &str),
+    transfer_job_metadata: fn(&str, &str),
+}
+
+impl MediaRuntime {
+    pub(crate) fn new(
+        binary: String,
+        augmented_path: String,
+        js_runtime: Option<String>,
+        organize: bool,
+        notify: fn(&str, &str),
+        transfer_job_metadata: fn(&str, &str),
+    ) -> Self {
+        Self {
+            binary,
+            augmented_path,
+            js_runtime,
+            organize,
+            notify,
+            transfer_job_metadata,
+        }
+    }
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
 
 pub(crate) struct SiteCommandSpec<'a> {
     pub(crate) binary: &'a str,
@@ -385,35 +426,26 @@ pub(crate) fn start_direct_media(
     Ok(gid)
 }
 
-pub(crate) type SiteStarter = fn(
-    String,
-    MediaDownloadOptions,
-    Vec<MediaCandidate>,
-    bool,
-    bool,
-    Option<MediaPayloadIssue>,
-) -> Result<String, String>;
-
 pub(crate) fn start_media_candidates(
     candidates: Vec<MediaCandidate>,
     options: MediaDownloadOptions,
-    organize: bool,
-    site_starter: SiteStarter,
+    runtime: MediaRuntime,
 ) -> Result<String, String> {
     let mut errors = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
         let routing = decide_media_route(candidate, &options);
         if routing.route == Route::Ytdlp {
-            return site_starter(
+            return start_site_download_with_fallbacks(
                 candidate.url.clone(),
                 options.clone(),
                 candidates[index + 1..].to_vec(),
                 true,
                 false,
                 None,
+                runtime,
             );
         }
-        match start_direct_media(candidate, &options, &routing, organize) {
+        match start_direct_media(candidate, &options, &routing, runtime.organize) {
             Ok(gid) => return Ok(gid),
             Err(error) => errors.push(error),
         }
@@ -421,4 +453,402 @@ pub(crate) fn start_media_candidates(
     Err(errors
         .pop()
         .unwrap_or_else(|| "no viable media candidate".into()))
+}
+
+struct SiteFinalizationContext {
+    job_id: String,
+    source_url: String,
+    format: String,
+    referer: Option<String>,
+    output_reservation: Option<String>,
+    fallback_options: MediaDownloadOptions,
+    fallback_candidates: Vec<MediaCandidate>,
+    force_ytdlp: bool,
+    transport_retry_attempted: bool,
+    forced_manifest: Option<MediaPayloadIssue>,
+    runtime: MediaRuntime,
+}
+
+fn finalize_site_download(
+    mut child: Child,
+    stdout: Option<ChildStdout>,
+    stderr_reader: std::thread::JoinHandle<()>,
+    error_buffer: MediaErrorBuffer,
+    context: SiteFinalizationContext,
+) {
+    let SiteFinalizationContext {
+        job_id,
+        source_url,
+        format,
+        referer,
+        output_reservation,
+        fallback_options,
+        fallback_candidates,
+        force_ytdlp,
+        transport_retry_attempted,
+        forced_manifest,
+        runtime,
+    } = context;
+    let invalid_output = consume_site_stdout(stdout, &job_id, &source_url);
+    let process_success = child.wait().map(|status| status.success()).unwrap_or(false);
+    let _ = stderr_reader.join();
+    if let Some(path) = output_reservation.as_deref() {
+        unreserve(path);
+    }
+    if let Ok(mut processes) = site_processes().lock() {
+        processes.remove(&job_id);
+    }
+    let cancelled = site_cancelled()
+        .lock()
+        .map(|mut ids| ids.remove(&job_id))
+        .unwrap_or(false);
+    if cancelled {
+        return;
+    }
+    let mut error_lines = error_buffer
+        .lock()
+        .map(|errors| errors.clone())
+        .unwrap_or_default();
+    if let Some((path, issue)) = invalid_output.as_ref() {
+        let _ = std::fs::remove_file(path);
+        error_lines.push(format!(
+            "ERROR: Downloaded response was an {}, not a media file",
+            issue.description()
+        ));
+    }
+    let success = process_success && invalid_output.is_none();
+    if !success {
+        if forced_manifest.is_none()
+            && let Some((_, issue)) = invalid_output.as_ref()
+            && issue.ffmpeg_input_format().is_some()
+            && let Ok(retry_id) = start_site_download_with_fallbacks(
+                source_url.clone(),
+                fallback_options.clone(),
+                fallback_candidates.clone(),
+                true,
+                transport_retry_attempted,
+                Some(*issue),
+                runtime.clone(),
+            )
+        {
+            (runtime.transfer_job_metadata)(&job_id, &retry_id);
+            if let Ok(mut jobs) = site_jobs().lock() {
+                jobs.retain(|job| job.get("gid").and_then(Value::as_str) != Some(job_id.as_str()));
+            }
+            return;
+        }
+        if !transport_retry_attempted
+            && error_lines
+                .iter()
+                .any(|line| retryable_media_transport_error(line))
+            && let Ok(retry_id) = start_site_download_with_fallbacks(
+                source_url.clone(),
+                fallback_options.clone(),
+                fallback_candidates.clone(),
+                force_ytdlp,
+                true,
+                forced_manifest,
+                runtime.clone(),
+            )
+        {
+            (runtime.transfer_job_metadata)(&job_id, &retry_id);
+            if let Ok(mut jobs) = site_jobs().lock() {
+                jobs.retain(|job| job.get("gid").and_then(Value::as_str) != Some(job_id.as_str()));
+            }
+            return;
+        }
+        let unsupported_url = error_lines
+            .iter()
+            .rev()
+            .find_map(|line| {
+                line.split("Unsupported URL:")
+                    .nth(1)
+                    .map(|value| value.split_whitespace().next().unwrap_or("").to_string())
+            })
+            .map(|url| unwrap_media_url(&url))
+            .filter(|url| url.starts_with("http"));
+        let direct_url = unsupported_url.filter(|url| {
+            is_direct_file_url(url) || {
+                let candidate_url = url.clone();
+                let candidate_referer = referer.clone();
+                tauri::async_runtime::block_on(async move {
+                    url_is_media(&candidate_url, candidate_referer.as_deref()).await
+                })
+            }
+        });
+        if let Some(url) = direct_url {
+            let candidate = MediaCandidate {
+                url,
+                kind: "file".into(),
+                content_type: None,
+            };
+            if start_direct_media(
+                &candidate,
+                &fallback_options,
+                &Routing::just(Route::Aria2),
+                runtime.organize,
+            )
+            .is_ok()
+            {
+                if let Ok(mut jobs) = site_jobs().lock() {
+                    jobs.retain(|job| {
+                        job.get("gid").and_then(Value::as_str) != Some(job_id.as_str())
+                    });
+                }
+                return;
+            }
+        }
+        if !fallback_candidates.is_empty()
+            && start_media_candidates(fallback_candidates, fallback_options, runtime.clone())
+                .is_ok()
+        {
+            if let Ok(mut jobs) = site_jobs().lock() {
+                jobs.retain(|job| job.get("gid").and_then(Value::as_str) != Some(job_id.as_str()));
+            }
+            return;
+        }
+        let log_path = download_dir().join("downman-ytdlp.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let _ = writeln!(file, "\n=== {job_id} | -f {format} | {source_url} ===");
+            for line in &error_lines {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+    let reason = error_lines
+        .iter()
+        .rev()
+        .find(|line| line.contains("ERROR"))
+        .or_else(|| error_lines.last())
+        .cloned()
+        .unwrap_or_default();
+    let mut completed_path = String::new();
+    update_site_job(&job_id, |job| {
+        job["status"] = json!(if success { "complete" } else { "error" });
+        job["downloadSpeed"] = json!("0");
+        if success {
+            let total = job["totalLength"].clone();
+            job["completedLength"] = total;
+            completed_path = job["files"][0]["path"].as_str().unwrap_or("").to_string();
+        } else if !reason.is_empty() {
+            let mut message: String = reason
+                .trim()
+                .trim_start_matches("ERROR: ")
+                .chars()
+                .take(200)
+                .collect();
+            let lowercase = message.to_lowercase();
+            if lowercase.contains("sign in to confirm")
+                || lowercase.contains("not a bot")
+                || lowercase.contains(" 403")
+                || lowercase.contains("http error 403")
+            {
+                message.push_str(
+                    "  — tip: enable “cookies from browser” in the DownMan extension options.",
+                );
+            }
+            job["errorMessage"] = json!(message);
+        }
+    });
+    if success && !completed_path.is_empty() {
+        let name = std::path::Path::new(&completed_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("video")
+            .to_string();
+        (runtime.notify)(&format!("✓ Downloaded: {name}"), &completed_path);
+    }
+}
+
+pub(crate) fn start_site_download(
+    url: String,
+    options: MediaDownloadOptions,
+    runtime: MediaRuntime,
+) -> Result<String, String> {
+    start_site_download_with_fallbacks(url, options, Vec::new(), false, false, None, runtime)
+}
+
+pub(crate) fn start_site_download_with_fallbacks(
+    url: String,
+    mut options: MediaDownloadOptions,
+    fallback_candidates: Vec<MediaCandidate>,
+    force_ytdlp: bool,
+    transport_retry_attempted: bool,
+    forced_manifest: Option<MediaPayloadIssue>,
+    runtime: MediaRuntime,
+) -> Result<String, String> {
+    let url = unwrap_media_url(&url);
+    options.paused = false;
+    let fallback_options = options.clone();
+    let MediaDownloadOptions {
+        format,
+        referer,
+        cookies: cookies_browser,
+        subs,
+        sponsorblock,
+        out_dir,
+        out_name,
+        profile,
+        ..
+    } = options;
+    if should_shortcut_site_to_direct(&url, force_ytdlp) {
+        let candidate = MediaCandidate {
+            url,
+            kind: "file".into(),
+            content_type: None,
+        };
+        let result = start_direct_media(
+            &candidate,
+            &fallback_options,
+            &Routing::just(Route::Aria2),
+            runtime.organize,
+        );
+        if result.is_err() && !fallback_candidates.is_empty() {
+            return start_media_candidates(fallback_candidates, fallback_options, runtime);
+        }
+        return result;
+    }
+    let output_dir = out_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| media_policy::output_dir(&profile, &download_dir().join("Video")));
+    std::fs::create_dir_all(&output_dir).ok();
+    let (out_template, output_reservation) = match out_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => {
+            let (stem, reservation) = unique_ytdlp_stem(&output_dir, name);
+            (
+                output_dir.join(format!("{stem}.%(ext)s")),
+                Some(reservation),
+            )
+        }
+        None if !profile.filename_template.trim().is_empty() => {
+            let template = profile.filename_template.trim().replace(['/', '\\'], "_");
+            let template = if template.contains("%(ext)s") {
+                template
+            } else {
+                format!("{template}.%(ext)s")
+            };
+            (output_dir.join(template), None)
+        }
+        None => {
+            let nonce = now_ms();
+            (
+                output_dir.join(format!(
+                    "%(title).80s_[%(uploader_id).40s_%(id)s]_[%(resolution)s]_{nonce}.%(ext)s"
+                )),
+                None,
+            )
+        }
+    };
+    let id = format!("site-{}", now_ms());
+
+    mark_download_added(&id);
+    attach_profile_snapshot(&id, &profile);
+    let job_network = dl_meta()
+        .lock()
+        .ok()
+        .and_then(|metadata| {
+            metadata
+                .get(&id)
+                .map(|entry| entry.network_override.clone())
+        })
+        .unwrap_or_default();
+
+    site_jobs().lock().unwrap().push(json!({
+        "gid": id, "status": "active",
+        "addedAt": now_ms() as u64,
+        "totalLength": "0", "completedLength": "0", "downloadSpeed": "0",
+        "connections": "1", "dir": output_dir.display().to_string(),
+        "files": [{ "path": url.clone(), "uris": [{ "uri": url.clone() }] }], "dmKind": "site",
+        "dmTitle": out_name.clone().unwrap_or_default(),
+        "dmElapsedSeconds": 0.0, "dmDurationSeconds": 0.0, "dmProcessingSpeed": "",
+        "dmTotalEstimated": false,
+        "dmFormat": format.clone(), "dmReferer": referer.clone(), "dmCookies": cookies_browser.clone(),
+        "dmSubs": subs, "dmSponsorblock": sponsorblock,
+        "dmOutDir": out_dir.clone(), "dmOutName": out_name.clone(),
+        "dmProfileId": profile.id, "dmProfile": profile
+    }));
+    assign_profile_queue(&url, &profile);
+
+    let fallback_referer = referer.clone();
+    let mut command = build_site_download_command(SiteCommandSpec {
+        binary: &runtime.binary,
+        augmented_path: &runtime.augmented_path,
+        js_runtime: runtime.js_runtime.as_deref(),
+        url: &url,
+        out_template: &out_template,
+        out_name: out_name.as_deref(),
+        format: &format,
+        referer: referer.as_deref(),
+        cookies_browser: cookies_browser.as_deref(),
+        subs,
+        sponsorblock,
+        profile: &profile,
+        network: &job_network,
+        forced_manifest,
+    });
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(path) = output_reservation.as_deref() {
+                unreserve(path);
+            }
+            if !fallback_candidates.is_empty()
+                && let Ok(fallback_id) =
+                    start_media_candidates(fallback_candidates, fallback_options, runtime.clone())
+            {
+                if let Ok(mut jobs) = site_jobs().lock() {
+                    jobs.retain(|job| job.get("gid").and_then(Value::as_str) != Some(id.as_str()));
+                }
+                return Ok(fallback_id);
+            }
+            update_site_job(&id, |job| {
+                job["status"] = json!("error");
+                job["errorMessage"] = json!(format!("yt-dlp failed to start: {error}"));
+            });
+            return Err(format!("yt-dlp: {error}"));
+        }
+    };
+    if let Ok(mut processes) = site_processes().lock() {
+        processes.insert(id.clone(), child.id());
+    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let worker_id = id.clone();
+    let worker_url = url.clone();
+    let worker_format = format.clone();
+    let (error_buffer, stderr_reader) = spawn_site_stderr_reader(stderr, id.clone());
+    std::thread::spawn(move || {
+        finalize_site_download(
+            child,
+            stdout,
+            stderr_reader,
+            error_buffer,
+            SiteFinalizationContext {
+                job_id: worker_id,
+                source_url: worker_url,
+                format: worker_format,
+                referer: fallback_referer,
+                output_reservation,
+                fallback_options,
+                fallback_candidates,
+                force_ytdlp,
+                transport_retry_attempted,
+                forced_manifest,
+                runtime,
+            },
+        );
+    });
+    Ok(id)
 }
