@@ -17,6 +17,8 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ### Fixed
 
+- Read the installed package version at runtime in About and copied diagnostics instead of showing
+  a stale hardcoded `1.2.0` label after upgrading to 1.3.0.
 - Stop calling Chromium's filename `suggest()` callback after DownMan has already canceled and
   erased the provisional browser row, eliminating the extension-level `Invalid downloadId` error.
   Fallback and cancellation-failure paths still release filename ownership normally.

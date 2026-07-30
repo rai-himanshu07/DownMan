@@ -11,6 +11,12 @@ DownMan 1.3.0 makes authenticated browser handoffs native, improves exact-player
 - **Filesystem-safe output names** - generated and browser-provided names stay below Linux component limits while preserving useful extensions and collision suffixes.
 - **Maintainable backend ownership** - the Rust composition root was split into focused services for bridge, media, policy, monitoring, completion, source editing, snapshots, and file operations without changing public command behavior.
 
+## Maintenance Refresh
+
+Desktop packages refreshed on 2026-07-30 now read the installed package version dynamically in
+About and copied diagnostics. This corrects the stale `1.2.0` label shown by the original 1.3.0
+desktop build; extension packages are unchanged.
+
 ## Downloads
 
 | File | Platform |

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { api } from "../lib/api";
 import { toast } from "../lib/toast";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -11,6 +12,7 @@ interface DiagInfo {
 }
 
 export default function AboutView() {
+  const [appVersion, setAppVersion] = useState("…");
   const [diag, setDiag] = useState<DiagInfo | null>(null);
   const [copying, setCopying] = useState(false);
   const [ytVer, setYtVer] = useState<string>("…");
@@ -22,6 +24,7 @@ export default function AboutView() {
   const [appUpdateMessage, setAppUpdateMessage] = useState("");
 
   useEffect(() => {
+    getVersion().then(setAppVersion).catch(() => setAppVersion("unknown"));
     Promise.all([api.info(), api.bridgeInfo()]).then(([info, bridge]) => {
       setDiag({
         dir: info.dir,
@@ -75,7 +78,7 @@ export default function AboutView() {
     if (!diag) return;
     setCopying(true);
     const text = [
-      `DownMan v1.2.0`,
+      `DownMan v${appVersion}`,
       `License: MIT (see LICENSE)`,
       `Engine: aria2`,
       `Download folder: ${diag.dir}`,
@@ -107,7 +110,7 @@ export default function AboutView() {
         <img src="/downman.png" alt="DownMan" className="w-14 h-14 rounded-2xl" />
         <div>
           <div className="text-xl font-bold">DownMan</div>
-          <div className="text-sm text-slate-500">v1.2.0 · aria2 engine · Linux</div>
+          <div className="text-sm text-slate-500">v{appVersion} · aria2 engine · Linux</div>
         </div>
       </div>
 
@@ -125,7 +128,7 @@ export default function AboutView() {
         <h3 className="font-semibold">Diagnostics</h3>
         {diag ? (
           <div className="space-y-1.5 text-sm text-slate-400 font-mono text-xs">
-            <DiagRow label="Version" value="1.2.0 · Linux" />
+            <DiagRow label="Version" value={`${appVersion} · Linux`} />
             <DiagRow label="License" value="MIT" />
             <DiagRow label="Download folder" value={diag.dir} />
             <DiagRow label="Bridge" value={`${diag.bridgeRunning ? "running" : "offline"} — ${diag.bridgeUrl}`} />
