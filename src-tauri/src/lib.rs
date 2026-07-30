@@ -1,6 +1,7 @@
 mod archive;
 mod aria2;
 mod autostart;
+mod browser_rules;
 mod collections;
 mod file_naming;
 mod media_policy;
@@ -17,6 +18,9 @@ use aria2::{Aria2, Snapshot};
 use autostart::{autostart_enabled, autostart_file, repair_autostart_entry, set_autostart};
 #[cfg(test)]
 use autostart::{autostart_entry, desktop_exec_arg, repair_autostart_entry_at};
+#[cfg(test)]
+use browser_rules::default_rules;
+use browser_rules::{get_rules, load_rules, rules, save_rules, set_rules};
 #[cfg(test)]
 use file_naming::{
     FILESYSTEM_NAME_MAX_BYTES, MAX_OUTPUT_FILENAME_BYTES, normalized_output_filename,
@@ -103,8 +107,6 @@ static AUTO_TRACKERS: OnceCell<Mutex<Vec<String>>> = OnceCell::new();
 static HISTORY_LIMIT: AtomicUsize = AtomicUsize::new(500);
 /// A pending "open the Site Grabber for this URL" request from the extension.
 static GRAB_REQUEST: OnceCell<Mutex<Option<String>>> = OnceCell::new();
-/// Browser interception rules (auto-download file types + site/address blocklists).
-static RULES: OnceCell<Mutex<Value>> = OnceCell::new();
 /// Editable categories: each { name, exts[], folder } drives sorting + folders.
 static CATEGORIES: OnceCell<Mutex<Value>> = OnceCell::new();
 /// Download queues (definitions) and per-URL membership map.
@@ -620,59 +622,6 @@ fn load_history() {
             save_history();
         }
     }
-}
-
-fn rules() -> &'static Mutex<Value> {
-    RULES.get_or_init(|| Mutex::new(default_rules()))
-}
-
-/// Capture defaults: which file types to auto-grab, and which sites to ignore.
-fn default_rules() -> Value {
-    json!({
-        "enabled": true,
-        "authenticatedTakeover": false,
-        "autoExts": ["3GP","7Z","AAC","ACE","AIF","APK","ARJ","ASF","AVI","BIN","BZ2","DEB","EXE","GZ","GZIP","IMG","ISO","LZH","M4A","M4V","MD","MKV","MOV","MP3","MP4","MPA","MPE","MPEG","MPG","MSI","MSU","OGG","OGV","PDF","PLJ","PPS","PPT","QT","RA","RAR","RM","RMVB","SEA","SIT","SITX","TAR","TIF","TIFF","WAV","WMA","WMV","Z","ZIP"],
-        "blockSites": ["*.update.microsoft.com","download.windowsupdate.com","*.download.windowsupdate.com","siteseal.thawte.com","ecom.cimetz.com","*.voice2page.com"],
-        "blockAddresses": []
-    })
-}
-
-fn rules_file() -> std::path::PathBuf {
-    state_dir().join(".downman-rules.json")
-}
-
-fn load_rules() {
-    if let Ok(s) = std::fs::read_to_string(rules_file())
-        && let Ok(v) = serde_json::from_str::<Value>(&s)
-        && let Ok(mut r) = rules().lock()
-    {
-        *r = v;
-    }
-}
-
-fn save_rules() {
-    if let Ok(r) = rules().lock()
-        && let Ok(s) = serde_json::to_string_pretty(&*r)
-    {
-        let _ = std::fs::write(rules_file(), s);
-    }
-}
-
-#[tauri::command]
-fn get_rules() -> Value {
-    rules()
-        .lock()
-        .map(|r| r.clone())
-        .unwrap_or_else(|_| default_rules())
-}
-
-#[tauri::command]
-fn set_rules(data: Value) -> Result<(), String> {
-    if let Ok(mut r) = rules().lock() {
-        *r = data;
-    }
-    save_rules();
-    Ok(())
 }
 
 fn categories() -> &'static Mutex<Value> {
