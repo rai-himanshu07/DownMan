@@ -100,12 +100,12 @@ The app writes downloads to `~/Downloads/DownMan/` and keeps app-owned state und
 npm run app:build -- --bundles deb appimage   # → src-tauri/target/release/bundle/{deb,appimage}/
 
 # .deb — pulls in aria2 + ffmpeg automatically:
-sudo apt install ./src-tauri/target/release/bundle/deb/downman_1.2.0_amd64.deb
+sudo apt install ./src-tauri/target/release/bundle/deb/downman_1.3.0_amd64.deb
 
 # AppImage — portable, but install its two runtime tools yourself first:
 sudo apt install aria2 ffmpeg
-chmod +x ./src-tauri/target/release/bundle/appimage/downman_1.2.0_amd64.AppImage
-./src-tauri/target/release/bundle/appimage/downman_1.2.0_amd64.AppImage
+chmod +x ./src-tauri/target/release/bundle/appimage/downman_1.3.0_amd64.AppImage
+./src-tauri/target/release/bundle/appimage/downman_1.3.0_amd64.AppImage
 ```
 
 > **AppImage note:** the AppImage bundles the app + the WebKit/GTK runtime, but **not** `aria2`/`ffmpeg`
