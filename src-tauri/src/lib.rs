@@ -15,6 +15,7 @@ mod search;
 mod settings;
 mod state_db;
 mod subscriptions;
+mod task_utils;
 mod trackers;
 mod url_utils;
 
@@ -63,6 +64,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use task_utils::{is_superseded, task_name, url_of_task};
 use tauri::Manager;
 use tokio::io::AsyncWriteExt;
 use trackers::{
@@ -628,17 +630,6 @@ fn load_history() {
             save_history();
         }
     }
-}
-
-fn url_of_task(t: &Value) -> String {
-    t.get("files")
-        .and_then(|f| f.get(0))
-        .and_then(|f| f.get("uris"))
-        .and_then(|u| u.get(0))
-        .and_then(|u| u.get("uri"))
-        .and_then(|u| u.as_str())
-        .unwrap_or("")
-        .to_string()
 }
 
 /// Apply each queue's rules: pause a stopped queue's members, cap concurrency and
@@ -8083,59 +8074,6 @@ fn move_file(gid: String, new_dir: String) -> Result<String, String> {
 #[tauri::command]
 fn set_organize(enable: bool) {
     ORGANIZE.store(enable, Ordering::Relaxed);
-}
-
-/// Resolve a human-friendly file name from an aria2 task value.
-fn task_name(t: &Value) -> String {
-    if let Some(title) = t
-        .get("dmTitle")
-        .and_then(Value::as_str)
-        .filter(|title| !title.is_empty())
-    {
-        return title.to_string();
-    }
-    if let Some(n) = t
-        .get("bittorrent")
-        .and_then(|b| b.get("info"))
-        .and_then(|i| i.get("name"))
-        .and_then(|n| n.as_str())
-    {
-        return n.to_string();
-    }
-    let p = t
-        .get("files")
-        .and_then(|f| f.get(0))
-        .and_then(|f| f.get("path"))
-        .and_then(|p| p.as_str())
-        .unwrap_or("download");
-    std::path::Path::new(p)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(p)
-        .to_string()
-}
-
-/// True for a download that has been replaced by another and must never be
-/// shown or recorded: a magnet's metadata fetch (which spawns the real torrent,
-/// exposed via `followedBy`) or any `[METADATA]…` placeholder.
-fn is_superseded(t: &Value) -> bool {
-    if t.get("followedBy")
-        .and_then(|v| v.as_array())
-        .map(|a| !a.is_empty())
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    if task_name(t).starts_with("[METADATA]") {
-        return true;
-    }
-    t.get("files")
-        .and_then(|f| f.get(0))
-        .and_then(|f| f.get("path"))
-        .and_then(|p| p.as_str())
-        .and_then(|p| std::path::Path::new(p).file_name().and_then(|n| n.to_str()))
-        .map(|b| b.starts_with("[METADATA]"))
-        .unwrap_or(false)
 }
 
 fn notify(title: &str, body: &str) {
