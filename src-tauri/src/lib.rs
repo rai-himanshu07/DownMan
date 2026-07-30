@@ -4,6 +4,7 @@ mod autostart;
 mod browser_rules;
 mod collections;
 mod download_categories;
+mod download_queues;
 mod file_naming;
 mod media_policy;
 mod preflight;
@@ -25,6 +26,12 @@ use browser_rules::{get_rules, load_rules, rules, save_rules, set_rules};
 #[cfg(test)]
 use download_categories::{category_auto_capture_additions, default_categories};
 use download_categories::{category_of, get_categories, load_categories, set_categories};
+#[cfg(test)]
+use download_queues::normalize_queue_memberships;
+use download_queues::{
+    assign_queue, default_queues, get_queues, load_qmember, load_queues, qhadactive, qmember,
+    queue_ids, queues, save_qmember, set_queue_running, set_queues,
+};
 #[cfg(test)]
 use file_naming::{
     FILESYSTEM_NAME_MAX_BYTES, MAX_OUTPUT_FILENAME_BYTES, normalized_output_filename,
@@ -111,11 +118,6 @@ static AUTO_TRACKERS: OnceCell<Mutex<Vec<String>>> = OnceCell::new();
 static HISTORY_LIMIT: AtomicUsize = AtomicUsize::new(500);
 /// A pending "open the Site Grabber for this URL" request from the extension.
 static GRAB_REQUEST: OnceCell<Mutex<Option<String>>> = OnceCell::new();
-/// Download queues (definitions) and per-URL membership map.
-static QUEUES: OnceCell<Mutex<Value>> = OnceCell::new();
-static QMEMBER: OnceCell<Mutex<Value>> = OnceCell::new();
-/// Per-queue "had active members" latch so an on-complete action fires once.
-static QHADACTIVE: OnceCell<Mutex<std::collections::HashMap<String, bool>>> = OnceCell::new();
 /// Watch the clipboard for copied download links (opt-in from Settings).
 static CLIPBOARD_WATCH: AtomicBool = AtomicBool::new(false);
 /// Auto-pause downloads while on a metered connection (hotspot etc.).
@@ -626,64 +628,6 @@ fn load_history() {
     }
 }
 
-fn queues() -> &'static Mutex<Value> {
-    QUEUES.get_or_init(|| Mutex::new(default_queues()))
-}
-
-fn default_queues() -> Value {
-    json!([{ "id": "main", "name": "Main", "maxActive": 0, "speed": 0, "running": true, "schedule": null }])
-}
-
-fn queues_file() -> std::path::PathBuf {
-    state_dir().join(".downman-queues.json")
-}
-
-fn load_queues() {
-    if let Ok(s) = std::fs::read_to_string(queues_file())
-        && let Ok(v @ Value::Array(_)) = serde_json::from_str::<Value>(&s)
-        && let Ok(mut q) = queues().lock()
-    {
-        *q = v;
-    }
-}
-
-fn save_queues() {
-    if let Ok(q) = queues().lock()
-        && let Ok(s) = serde_json::to_string_pretty(&*q)
-    {
-        let _ = std::fs::write(queues_file(), s);
-    }
-}
-
-fn qmember() -> &'static Mutex<Value> {
-    QMEMBER.get_or_init(|| Mutex::new(json!({})))
-}
-
-fn qmember_file() -> std::path::PathBuf {
-    state_dir().join(".downman-queue-map.json")
-}
-
-fn load_qmember() {
-    if let Ok(s) = std::fs::read_to_string(qmember_file())
-        && let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(&s)
-        && let Ok(mut m) = qmember().lock()
-    {
-        *m = v;
-    }
-}
-
-fn save_qmember() {
-    if let Ok(m) = qmember().lock()
-        && let Ok(s) = serde_json::to_string_pretty(&*m)
-    {
-        let _ = std::fs::write(qmember_file(), s);
-    }
-}
-
-fn qhadactive() -> &'static Mutex<std::collections::HashMap<String, bool>> {
-    QHADACTIVE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-}
-
 fn url_of_task(t: &Value) -> String {
     t.get("files")
         .and_then(|f| f.get(0))
@@ -693,106 +637,6 @@ fn url_of_task(t: &Value) -> String {
         .and_then(|u| u.as_str())
         .unwrap_or("")
         .to_string()
-}
-
-#[tauri::command]
-fn get_queues() -> Value {
-    queues()
-        .lock()
-        .map(|q| q.clone())
-        .unwrap_or_else(|_| default_queues())
-}
-
-fn queue_ids(data: &Value) -> std::collections::HashSet<String> {
-    data.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|queue| queue.get("id").and_then(|id| id.as_str()))
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(String::from)
-        .collect()
-}
-
-fn normalize_queue_memberships(queue_data: &Value, memberships: &mut Value) -> bool {
-    let known = queue_ids(queue_data);
-    let Some(map) = memberships.as_object_mut() else {
-        return false;
-    };
-    let mut changed = false;
-    for queue in map.values_mut() {
-        let valid = queue.as_str().map(|id| known.contains(id)).unwrap_or(false);
-        if !valid {
-            *queue = json!("main");
-            changed = true;
-        }
-    }
-    changed
-}
-
-#[tauri::command]
-fn set_queues(data: Value) -> Result<(), String> {
-    let Value::Array(_) = &data else {
-        return Err("expected array".into());
-    };
-    let ids = queue_ids(&data);
-    if !ids.contains("main") {
-        return Err("the Main queue cannot be removed".into());
-    }
-    {
-        let mut q = queues().lock().map_err(|_| "queue settings unavailable")?;
-        *q = data.clone();
-    }
-    save_queues();
-    let normalized = {
-        let mut memberships = qmember()
-            .lock()
-            .map_err(|_| "queue assignments unavailable")?;
-        normalize_queue_memberships(&data, &mut memberships)
-    };
-    if normalized {
-        save_qmember();
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn assign_queue(url: String, queue: String) -> Result<(), String> {
-    if url.is_empty() {
-        return Err("no url".into());
-    }
-    let known = queues()
-        .lock()
-        .map(|data| queue_ids(&data))
-        .map_err(|_| "queue settings unavailable")?;
-    if !known.contains(&queue) {
-        return Err("queue does not exist".into());
-    }
-    let mut memberships = qmember()
-        .lock()
-        .map_err(|_| "queue assignments unavailable")?;
-    if let Value::Object(map) = &mut *memberships {
-        map.insert(url, json!(queue));
-    }
-    drop(memberships);
-    save_qmember();
-    Ok(())
-}
-
-#[tauri::command]
-async fn set_queue_running(id: String, running: bool) -> Result<(), String> {
-    if let Ok(mut q) = queues().lock()
-        && let Value::Array(arr) = &mut *q
-    {
-        for item in arr.iter_mut() {
-            if item.get("id").and_then(|i| i.as_str()) == Some(id.as_str()) {
-                item["running"] = json!(running);
-            }
-        }
-    }
-    save_queues();
-    gate_queues().await;
-    Ok(())
 }
 
 /// Apply each queue's rules: pause a stopped queue's members, cap concurrency and
