@@ -94,6 +94,7 @@ use history::{
 use media_jobs::{
     MediaErrorBuffer, SiteCommandSpec, build_site_download_command, consume_site_stdout,
     spawn_site_stderr_reader, start_direct_media as start_direct_media_job,
+    start_media_candidates as start_media_candidate_jobs,
 };
 #[cfg(test)]
 use media_progress::{
@@ -2001,27 +2002,12 @@ fn start_media_candidates(
     candidates: Vec<MediaCandidate>,
     options: MediaDownloadOptions,
 ) -> Result<String, String> {
-    let mut errors = Vec::new();
-    for (index, candidate) in candidates.iter().enumerate() {
-        let routing = decide_media_route(candidate, &options);
-        if routing.route == Route::Ytdlp {
-            return start_site_download_with_fallbacks(
-                candidate.url.clone(),
-                options.clone(),
-                candidates[index + 1..].to_vec(),
-                true,
-                false,
-                None,
-            );
-        }
-        match start_direct_media(candidate, &options, &routing) {
-            Ok(gid) => return Ok(gid),
-            Err(error) => errors.push(error),
-        }
-    }
-    Err(errors
-        .pop()
-        .unwrap_or_else(|| "no viable media candidate".into()))
+    start_media_candidate_jobs(
+        candidates,
+        options,
+        ORGANIZE.load(Ordering::Relaxed),
+        start_site_download_with_fallbacks,
+    )
 }
 
 fn start_site_download(url: String, options: MediaDownloadOptions) -> Result<String, String> {

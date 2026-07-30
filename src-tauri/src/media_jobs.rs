@@ -13,9 +13,9 @@ use crate::{
         FfmpegProgressRecord, MediaPayloadIssue, YtdlpProgressState, accumulate_ytdlp_progress,
         consume_ffmpeg_progress_line, downloaded_media_payload_issue, progress_number,
     },
-    media_routing::{MediaCandidate, MediaDownloadOptions},
+    media_routing::{MediaCandidate, MediaDownloadOptions, decide_media_route},
     profiles::DownloadProfile,
-    routing::Routing,
+    routing::{Route, Routing},
     scheduler,
     settings::download_dir,
     site_jobs::update_site_job,
@@ -383,4 +383,42 @@ pub(crate) fn start_direct_media(
         explicit_destinations.insert(gid.clone());
     }
     Ok(gid)
+}
+
+pub(crate) type SiteStarter = fn(
+    String,
+    MediaDownloadOptions,
+    Vec<MediaCandidate>,
+    bool,
+    bool,
+    Option<MediaPayloadIssue>,
+) -> Result<String, String>;
+
+pub(crate) fn start_media_candidates(
+    candidates: Vec<MediaCandidate>,
+    options: MediaDownloadOptions,
+    organize: bool,
+    site_starter: SiteStarter,
+) -> Result<String, String> {
+    let mut errors = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        let routing = decide_media_route(candidate, &options);
+        if routing.route == Route::Ytdlp {
+            return site_starter(
+                candidate.url.clone(),
+                options.clone(),
+                candidates[index + 1..].to_vec(),
+                true,
+                false,
+                None,
+            );
+        }
+        match start_direct_media(candidate, &options, &routing, organize) {
+            Ok(gid) => return Ok(gid),
+            Err(error) => errors.push(error),
+        }
+    }
+    Err(errors
+        .pop()
+        .unwrap_or_else(|| "no viable media candidate".into()))
 }
