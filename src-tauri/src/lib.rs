@@ -7,6 +7,7 @@ mod browser_rules;
 mod browser_takeover;
 mod clipboard;
 mod collections;
+mod completion_watcher;
 mod download_categories;
 mod download_files;
 mod download_meta;
@@ -70,6 +71,7 @@ use browser_takeover::{
     takeover_claim_status, takeover_claims, takeover_diagnostics,
 };
 use clipboard::{set_clipboard_watch, start_clipboard_watch};
+use completion_watcher::WatcherRuntime;
 #[cfg(test)]
 use download_categories::{category_auto_capture_additions, default_categories};
 use download_categories::{category_of, get_categories, load_categories, set_categories};
@@ -92,7 +94,7 @@ use file_naming::{
     FILESYSTEM_NAME_MAX_BYTES, MAX_OUTPUT_FILENAME_BYTES, bounded_output_filename,
     normalized_output_filename, reserved,
 };
-use file_naming::{organize_path, output_filename_with_content_type, unique_out, unreserve};
+use file_naming::{output_filename_with_content_type, unique_out, unreserve};
 #[cfg(test)]
 use history::{LifetimeStatsState, lifetime_stats_value, record_lifetime_entry};
 use history::{
@@ -133,7 +135,7 @@ use routing::{
     is_direct_file_url, is_known_ytdlp_host, is_stream_manifest, is_torrent_like,
     route_from_media_evidence, should_shortcut_site_to_direct,
 };
-use runtime_monitor::{monitor_global_stat, release_inhibitor, restore_paused, start_telemetry};
+use runtime_monitor::{release_inhibitor, restore_paused, start_telemetry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use settings::{download_dir, legacy_state_dir, load_download_dir, set_download_dir, state_dir};
@@ -152,7 +154,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use system::{set_auto_extract, set_av_scan};
-use task_utils::{is_superseded, task_name, url_of_task};
+#[cfg(test)]
+use task_utils::task_name;
+use task_utils::url_of_task;
 use tauri::Manager;
 use trackers::{
     add_trackers, fetch_and_apply_trackers, get_trackers, load_trackers, set_trackers,
@@ -174,14 +178,10 @@ static APP: OnceCell<tauri::AppHandle> = OnceCell::new();
 static ASK_BEFORE: AtomicBool = AtomicBool::new(true);
 /// Auto-sort finished files into category subfolders (synced from the UI).
 static ORGANIZE: AtomicBool = AtomicBool::new(true);
-/// Power off the machine once every download has finished.
-static SHUTDOWN_WHEN_DONE: AtomicBool = AtomicBool::new(false);
 /// Tray "Speed limit" toggle state + the limit it applies.
 static LIMIT_ON: AtomicBool = AtomicBool::new(false);
 static LIMIT_VAL: OnceCell<Mutex<String>> = OnceCell::new();
 static TRAY_LIMIT: OnceCell<tauri::menu::CheckMenuItem<tauri::Wry>> = OnceCell::new();
-/// Auto-retry bookkeeping: source URL -> attempts made.
-static RETRIES: OnceCell<Mutex<HashMap<String, u32>>> = OnceCell::new();
 /// Collection inspector session -> currently running media job (one at a time).
 static COLLECTION_ACTIVE_JOBS: OnceCell<Mutex<HashMap<String, String>>> = OnceCell::new();
 /// Authentication secrets are intentionally memory-only and disappear on restart.
@@ -193,10 +193,6 @@ fn limit_val() -> &'static Mutex<String> {
 
 fn aux_processes() -> &'static Mutex<HashSet<u32>> {
     AUX_PROCESSES.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn retries() -> &'static Mutex<HashMap<String, u32>> {
-    RETRIES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn collection_active_jobs() -> &'static Mutex<HashMap<String, String>> {
@@ -322,6 +318,10 @@ async fn reset_lifetime_stats() -> Value {
 /// speed for a running one, and fire the on-complete action when it drains.
 async fn gate_queues() {
     queue_runtime::gate_queues(QueueRuntime::new(signal_site_process, run_on_done)).await;
+}
+
+fn gate_queues_blocking() {
+    tauri::async_runtime::block_on(gate_queues());
 }
 
 fn run_on_done(action: &str) {
@@ -3402,10 +3402,7 @@ async fn retry_download(gid: String, cookies: Option<String>) -> Result<String, 
         .map_err(|e| e.to_string())?;
     mark_download_added(&new_gid);
     transfer_job_metadata(&gid, &new_gid);
-    retries()
-        .lock()
-        .ok()
-        .map(|mut attempts| attempts.remove(&url));
+    completion_watcher::clear_retry(&url);
     c.remove(&gid).await.map_err(|e| e.to_string())?;
     Ok(new_gid)
 }
@@ -3594,11 +3591,7 @@ async fn snapshot() -> Result<Snapshot, String> {
         .map(|map| map.clone())
         .unwrap_or_default();
     let redownload_targets = redownload::targets_snapshot();
-    let retry_map = retries()
-        .lock()
-        .ok()
-        .map(|retries| retries.clone())
-        .unwrap_or_default();
+    let retry_map = completion_watcher::retry_snapshot();
     let queues = queues()
         .lock()
         .map(|q| q.clone())
@@ -3679,13 +3672,6 @@ async fn set_selected_files(gid: String, indices: String) -> Result<(), String> 
         .map_err(|e| e.to_string())
 }
 
-/// Tracks the `.torrent` copy aria2 saves for each uploaded torrent
-/// (rpc-save-upload-metadata) so it can be removed once the download finishes.
-static TORRENT_META: OnceCell<Mutex<HashMap<String, String>>> = OnceCell::new();
-fn torrent_meta() -> &'static Mutex<HashMap<String, String>> {
-    TORRENT_META.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// Full paths of every `*.torrent` file aria2 may have saved in our dirs.
 fn scan_torrent_files() -> HashSet<String> {
     let mut out = HashSet::new();
@@ -3718,10 +3704,8 @@ async fn add_torrent(data: String, options: Value) -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
     mark_download_added(&gid);
-    if let Some(f) = scan_torrent_files().difference(&before).next().cloned()
-        && let Ok(mut m) = torrent_meta().lock()
-    {
-        m.insert(gid.clone(), f);
+    if let Some(path) = scan_torrent_files().difference(&before).next().cloned() {
+        completion_watcher::track_torrent_metadata(gid.clone(), path);
     }
     Ok(gid)
 }
@@ -3748,7 +3732,7 @@ async fn add_metalink(data: String, options: Value) -> Result<Value, String> {
 
 #[tauri::command]
 fn set_shutdown_when_done(enable: bool) {
-    SHUTDOWN_WHEN_DONE.store(enable, Ordering::Relaxed);
+    completion_watcher::set_shutdown_when_done(enable);
 }
 
 // ---- Download confirmation (P1 polish) ----
@@ -4090,6 +4074,10 @@ fn set_organize(enable: bool) {
     ORGANIZE.store(enable, Ordering::Relaxed);
 }
 
+fn organize_enabled() -> bool {
+    ORGANIZE.load(Ordering::Relaxed)
+}
+
 fn notify(title: &str, body: &str) {
     if let Some(app) = APP.get() {
         use tauri_plugin_notification::NotificationExt;
@@ -4108,6 +4096,13 @@ fn update_tray_tooltip(tooltip: &str) {
 /// Best-effort virus scan of a finished file via clamscan.
 fn av_scan_path(path: &str) {
     system::av_scan_path(path, notify);
+}
+
+fn postprocess_download(gid: &str, path: &str, name: &str) {
+    notify("✓ Download complete", name);
+    av_scan_path(path);
+    maybe_extract(path);
+    run_on_complete(gid, path, name);
 }
 
 /// Offer a copied link as a pending download (confirm sheet + probe).
@@ -4156,298 +4151,41 @@ fn offer_clipboard_download(url: String) {
     }
 }
 
+fn retry_media_transport(gid: &str, task: &Value, url: &str) -> bool {
+    let error_message = task
+        .get("errorMessage")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !retryable_media_transport_error(error_message) {
+        return false;
+    }
+    let Some(options) = direct_media_retry_options(gid, task) else {
+        return false;
+    };
+    let Ok(new_gid) =
+        start_site_download_with_fallbacks(url.to_string(), options, Vec::new(), true, false, None)
+    else {
+        return false;
+    };
+    transfer_job_metadata(gid, &new_gid);
+    if let Some(client) = ARIA2.get() {
+        let _ = tauri::async_runtime::block_on(client.remove(gid));
+    }
+    true
+}
+
 /// Background watcher: fires completion notifications, runs AV scans, and
 /// powers off the machine when "shutdown when done" is armed.
 fn start_watcher() {
-    std::thread::spawn(|| {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut retried: HashSet<String> = HashSet::new();
-        let mut primed = false;
-        let mut had_active = false;
-        loop {
-            std::thread::sleep(Duration::from_secs(2));
-            let mut active_count = 0u64;
-
-            // aria2 finished downloads.
-            if let Some(c) = ARIA2.get() {
-                if let Some(stat) = monitor_global_stat(c) {
-                    let a = stat
-                        .get("numActive")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    let w = stat
-                        .get("numWaiting")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    active_count += a + w;
-                }
-                if let Ok(stopped) = tauri::async_runtime::block_on(c.tell_stopped())
-                    && let Some(arr) = stopped.as_array()
-                {
-                    for t in arr {
-                        if t.get("status").and_then(|s| s.as_str()) != Some("complete") {
-                            continue;
-                        }
-                        let gid = t
-                            .get("gid")
-                            .and_then(|g| g.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if gid.is_empty() || seen.contains(&gid) {
-                            continue;
-                        }
-                        seen.insert(gid.clone());
-                        let name = task_name(t);
-                        // A finished download clears its auto-retry history.
-                        if let Ok(mut m) = retries().lock() {
-                            m.remove(&url_of_task(t));
-                        }
-                        // A magnet's metadata fetch is superseded by the real torrent it
-                        // spawns (via `followedBy`); never record the placeholder as a
-                        // finished download.
-                        if is_superseded(t) {
-                            continue;
-                        }
-                        // A re-download landed in a temp file: validate + swap it, drop the
-                        // ephemeral task, and skip history/notify — the original entry
-                        // already represents this file (so no duplicate/junk row lingers).
-                        if let Some((final_path, ext)) = redownload::take_target(&gid) {
-                            let temp_path = t
-                                .get("files")
-                                .and_then(|f| f.get(0))
-                                .and_then(|f| f.get("path"))
-                                .and_then(|p| p.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            redownload::finish_redownload(&temp_path, &final_path, &ext, notify);
-                            let _ = tauri::async_runtime::block_on(c.remove(&gid));
-                            continue;
-                        }
-                        let mut path = t
-                            .get("files")
-                            .and_then(|f| f.get(0))
-                            .and_then(|f| f.get("path"))
-                            .and_then(|p| p.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let is_torrent = t.get("bittorrent").is_some();
-                        let skip_org = no_organize()
-                            .lock()
-                            .map(|s| s.contains(&gid))
-                            .unwrap_or(false);
-                        if ORGANIZE.load(Ordering::Relaxed)
-                            && !is_torrent
-                            && !skip_org
-                            && !path.is_empty()
-                        {
-                            path = organize_path(&path);
-                        }
-                        // Snapshot the finished download into persistent history.
-                        let mut rec = t.clone();
-                        rec["status"] = json!("complete");
-                        rec["completedAt"] = json!(now_ms() as u64);
-                        if is_torrent {
-                            // Keep aria2's full multi-file list (per-file path/size/progress)
-                            // so the details view shows every file and sub-folder. Torrents
-                            // aren't reorganized, so the original absolute paths stay valid.
-                        } else {
-                            // Single-file downloads may have been moved into a category folder;
-                            // store one entry reflecting the final on-disk path.
-                            let uris = t
-                                .get("files")
-                                .and_then(|f| f.get(0))
-                                .and_then(|f| f.get("uris"))
-                                .cloned()
-                                .unwrap_or(json!([]));
-                            let len = t.get("totalLength").cloned().unwrap_or(json!("0"));
-                            rec["files"] = json!([{ "path": path, "length": len, "uris": uris }]);
-                        }
-                        record_history(rec);
-                        unreserve(&path);
-                        // Auto-remove aria2's saved upload-metadata .torrent now it's done.
-                        if let Some(meta) =
-                            torrent_meta().lock().ok().and_then(|mut m| m.remove(&gid))
-                        {
-                            let _ = std::fs::remove_file(&meta);
-                        }
-                        if primed {
-                            notify("✓ Download complete", &name);
-                            av_scan_path(&path);
-                            maybe_extract(&path);
-                            run_on_complete(&gid, &path, &name);
-                        }
-                    }
-                    // ---- Auto-retry transient failures ----
-                    // Network-ish errors get re-added with backoff (max 3 tries);
-                    // hard failures (404, disk full, duplicate) stay as errors.
-                    for t in arr {
-                        if t.get("status").and_then(|s| s.as_str()) != Some("error") {
-                            continue;
-                        }
-                        let gid = t
-                            .get("gid")
-                            .and_then(|g| g.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if gid.is_empty() || retried.contains(&gid) {
-                            continue;
-                        }
-                        retried.insert(gid.clone());
-                        if !primed {
-                            continue; // failures that pre-date this session aren't ours to retry
-                        }
-                        let code = t
-                            .get("errorCode")
-                            .and_then(|x| x.as_str())
-                            .and_then(|s| s.parse::<u32>().ok())
-                            .unwrap_or(0);
-                        if !matches!(code, 1 | 2 | 5 | 6 | 19 | 22 | 23) {
-                            continue;
-                        }
-                        let url = url_of_task(t);
-                        if !url.starts_with("http") {
-                            continue;
-                        }
-                        let error_message =
-                            t.get("errorMessage").and_then(Value::as_str).unwrap_or("");
-                        if retryable_media_transport_error(error_message)
-                            && let Some(options) = direct_media_retry_options(&gid, t)
-                            && let Ok(new_gid) = start_site_download_with_fallbacks(
-                                url.clone(),
-                                options,
-                                Vec::new(),
-                                true,
-                                false,
-                                None,
-                            )
-                        {
-                            transfer_job_metadata(&gid, &new_gid);
-                            let _ = tauri::async_runtime::block_on(c.remove(&gid));
-                            if let Ok(mut attempts) = retries().lock() {
-                                attempts.remove(&url);
-                            }
-                            continue;
-                        }
-                        let n = {
-                            let mut m = retries().lock().unwrap_or_else(|e| e.into_inner());
-                            let e = m.entry(url.clone()).or_insert(0);
-                            *e += 1;
-                            *e
-                        };
-                        if n > 3 {
-                            continue;
-                        }
-                        let dir = t
-                            .get("dir")
-                            .and_then(|d| d.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let out = t
-                            .get("files")
-                            .and_then(|f| f.get(0))
-                            .and_then(|f| f.get("path"))
-                            .and_then(|p| p.as_str())
-                            .and_then(|p| p.strip_prefix(&format!("{dir}/")).map(String::from))
-                            .filter(|s| !s.is_empty() && !s.contains('/'));
-                        let gid2 = gid.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_secs(5u64 << (n - 1).min(3)));
-                            let Some(c) = ARIA2.get() else { return };
-                            let mut opts = serde_json::Map::new();
-                            if !dir.is_empty() {
-                                opts.insert("dir".into(), json!(dir));
-                            }
-                            if let Some(o) = out {
-                                opts.insert("out".into(), json!(o));
-                            }
-                            if let Ok(new_gid) = tauri::async_runtime::block_on(
-                                c.add_uri(vec![url], Value::Object(opts)),
-                            ) {
-                                mark_download_added(&new_gid);
-                                transfer_job_metadata(&gid2, &new_gid);
-                                let _ = tauri::async_runtime::block_on(c.remove(&gid2));
-                            }
-                        });
-                    }
-                }
-            }
-
-            // yt-dlp site jobs: count active, harvest completed into history.
-            let mut newly_site: Vec<Value> = Vec::new();
-            if let Ok(jobs) = site_jobs().lock() {
-                for j in jobs.iter() {
-                    let status = j.get("status").and_then(|s| s.as_str()).unwrap_or("");
-                    if status == "active" || status == "paused" {
-                        active_count += 1;
-                    }
-                    if status != "complete" {
-                        continue;
-                    }
-                    let gid = j
-                        .get("gid")
-                        .and_then(|g| g.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if gid.is_empty() || seen.contains(&gid) {
-                        continue;
-                    }
-                    seen.insert(gid.clone());
-                    newly_site.push(j.clone());
-                }
-            }
-            for j in &newly_site {
-                let path = j
-                    .get("files")
-                    .and_then(|f| f.get(0))
-                    .and_then(|f| f.get("path"))
-                    .and_then(|p| p.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let mut rec = j.clone();
-                rec["completedAt"] = json!(now_ms() as u64);
-                record_history(rec);
-                if primed {
-                    let name = std::path::Path::new(&path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("video")
-                        .to_string();
-                    notify("✓ Download complete", &name);
-                }
-            }
-            if !newly_site.is_empty() {
-                let gids: HashSet<String> = newly_site
-                    .iter()
-                    .filter_map(|j| j.get("gid").and_then(|g| g.as_str()).map(String::from))
-                    .collect();
-                if let Ok(mut jobs) = site_jobs().lock() {
-                    jobs.retain(|j| {
-                        !gids.contains(j.get("gid").and_then(|g| g.as_str()).unwrap_or(""))
-                    });
-                }
-            }
-            primed = true;
-
-            // Enforce queue rules (pause/resume members, per-queue caps, on-complete).
-            tauri::async_runtime::block_on(gate_queues());
-
-            // Power off once everything that was running has drained.
-            if SHUTDOWN_WHEN_DONE.load(Ordering::Relaxed) {
-                if active_count > 0 {
-                    had_active = true;
-                } else if had_active {
-                    notify("Shutting down", "All downloads finished — powering off.");
-                    std::thread::sleep(Duration::from_secs(3));
-                    let _ = Command::new("systemctl").arg("poweroff").status();
-                    had_active = false;
-                }
-            } else {
-                had_active = false;
-            }
-        }
-    });
+    completion_watcher::start_watcher(WatcherRuntime::new(
+        organize_enabled,
+        record_history,
+        notify,
+        postprocess_download,
+        retry_media_transport,
+        transfer_job_metadata,
+        gate_queues_blocking,
+    ));
 }
 
 // ===================== Site Grabber (web crawler) =====================
