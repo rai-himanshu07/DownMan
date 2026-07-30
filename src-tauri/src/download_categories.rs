@@ -1,6 +1,6 @@
 use crate::{
     browser_rules::{rules, save_rules},
-    download_dir, state_dir,
+    settings::{download_dir, state_dir},
 };
 use once_cell::sync::OnceCell;
 use serde_json::{Value, json};

@@ -12,8 +12,10 @@ mod profiles;
 mod routing;
 mod scheduler;
 mod search;
+mod settings;
 mod state_db;
 mod subscriptions;
+mod trackers;
 mod url_utils;
 
 use aria2::{Aria2, Snapshot};
@@ -52,6 +54,7 @@ use routing::{
 use routing::{is_known_ytdlp_host, is_stream_manifest, route_from_media_evidence};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use settings::{download_dir, legacy_state_dir, load_download_dir, set_download_dir, state_dir};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -62,6 +65,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Manager;
 use tokio::io::AsyncWriteExt;
+use trackers::{
+    add_trackers, fetch_and_apply_trackers, get_trackers, load_trackers, set_trackers,
+    update_trackers,
+};
 use url_utils::{
     cd_filename, ext_for_ctype, filename_with_ext, host_of, percent_decode, url_filename,
 };
@@ -107,13 +114,8 @@ static LAST_BRIDGE_PING: AtomicU64 = AtomicU64::new(0);
 static BRIDGE_PAIRING_UNTIL: AtomicU64 = AtomicU64::new(0);
 static BRIDGE_TOKEN: OnceCell<Mutex<String>> = OnceCell::new();
 static REMOTE_TOKEN: OnceCell<String> = OnceCell::new();
-/// Custom download folder override (None = default).
-static DLDIR: OnceCell<Mutex<Option<String>>> = OnceCell::new();
 /// URLs whose downloads came from the Site Grabber (kept out of the main lists).
 static GRABBED: OnceCell<Mutex<Value>> = OnceCell::new();
-/// User-supplied and auto-fetched BitTorrent trackers.
-static CUSTOM_TRACKERS: OnceCell<Mutex<Vec<String>>> = OnceCell::new();
-static AUTO_TRACKERS: OnceCell<Mutex<Vec<String>>> = OnceCell::new();
 /// Max completed downloads kept in history (0 = unlimited).
 static HISTORY_LIMIT: AtomicUsize = AtomicUsize::new(500);
 /// A pending "open the Site Grabber for this URL" request from the extension.
@@ -3915,28 +3917,6 @@ fn random_secret() -> String {
         .collect()
 }
 
-fn default_dl_dir() -> std::path::PathBuf {
-    let base = dirs::download_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default());
-    base.join("DownMan")
-}
-
-fn legacy_state_dir() -> std::path::PathBuf {
-    default_dl_dir()
-}
-
-/// Stable XDG location for DownMan-owned state. User downloads stay separate.
-#[cfg(not(test))]
-fn state_dir() -> std::path::PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"))
-        .join("DownMan")
-}
-
-#[cfg(test)]
-fn state_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("downman-lib-tests-{}", std::process::id()))
-}
-
 #[tauri::command]
 fn list_download_profiles() -> Result<Vec<DownloadProfile>, String> {
     profiles::list(&state_dir())
@@ -4721,55 +4701,6 @@ fn yt_search_download(id: String, profile_id: Option<String>) -> Result<Value, S
     Ok(json!({ "queued": count }))
 }
 
-fn dldir() -> &'static Mutex<Option<String>> {
-    DLDIR.get_or_init(|| Mutex::new(None))
-}
-
-/// Where downloads are saved (user override, else the default).
-fn download_dir() -> std::path::PathBuf {
-    if let Ok(g) = dldir().lock()
-        && let Some(p) = g.as_ref()
-        && !p.trim().is_empty()
-    {
-        return std::path::PathBuf::from(p);
-    }
-    default_dl_dir()
-}
-
-fn dl_dir_file() -> std::path::PathBuf {
-    state_dir().join(".downman-dir.txt")
-}
-
-fn load_dl_dir() {
-    if let Ok(s) = std::fs::read_to_string(dl_dir_file()) {
-        let s = s.trim().to_string();
-        if !s.is_empty()
-            && let Ok(mut g) = dldir().lock()
-        {
-            *g = Some(s);
-        }
-    }
-}
-
-#[tauri::command]
-fn set_download_dir(path: String) -> Result<(), String> {
-    let p = path.trim().to_string();
-    std::fs::create_dir_all(state_dir()).ok();
-    if p.is_empty() {
-        let _ = std::fs::remove_file(dl_dir_file());
-        if let Ok(mut g) = dldir().lock() {
-            *g = None;
-        }
-    } else {
-        std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
-        let _ = std::fs::write(dl_dir_file(), &p);
-        if let Ok(mut g) = dldir().lock() {
-            *g = Some(p);
-        }
-    }
-    Ok(())
-}
-
 fn grabbed() -> &'static Mutex<Value> {
     GRABBED.get_or_init(|| Mutex::new(json!({})))
 }
@@ -4798,96 +4729,6 @@ fn mark_grabbed(url: &str) {
         m.insert(url.to_string(), json!(true));
     }
     save_grabbed();
-}
-
-fn custom_trackers() -> &'static Mutex<Vec<String>> {
-    CUSTOM_TRACKERS.get_or_init(|| Mutex::new(Vec::new()))
-}
-fn auto_trackers() -> &'static Mutex<Vec<String>> {
-    AUTO_TRACKERS.get_or_init(|| Mutex::new(Vec::new()))
-}
-fn trackers_file() -> std::path::PathBuf {
-    state_dir().join(".downman-trackers.txt")
-}
-fn load_trackers() {
-    if let Ok(s) = std::fs::read_to_string(trackers_file()) {
-        let list: Vec<String> = s
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect();
-        if let Ok(mut c) = custom_trackers().lock() {
-            *c = list;
-        }
-    }
-}
-async fn apply_trackers() {
-    let mut all: Vec<String> = Vec::new();
-    if let Ok(a) = auto_trackers().lock() {
-        all.extend(a.iter().cloned());
-    }
-    if let Ok(c) = custom_trackers().lock() {
-        all.extend(c.iter().cloned());
-    }
-    all.sort();
-    all.dedup();
-    if let Some(client) = ARIA2.get() {
-        let _ = client
-            .change_global_option(json!({ "bt-tracker": all.join(",") }))
-            .await;
-    }
-}
-
-#[tauri::command]
-fn get_trackers() -> String {
-    custom_trackers()
-        .lock()
-        .map(|c| c.join("\n"))
-        .unwrap_or_default()
-}
-
-#[tauri::command]
-async fn set_trackers(text: String) -> Result<(), String> {
-    let list: Vec<String> = text
-        .split(['\n', ','])
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if let Ok(mut c) = custom_trackers().lock() {
-        *c = list.clone();
-    }
-    let _ = std::fs::write(trackers_file(), list.join("\n"));
-    apply_trackers().await;
-    Ok(())
-}
-
-#[tauri::command]
-async fn add_trackers(gid: String, text: String) -> Result<(), String> {
-    let list: Vec<String> = text
-        .split(['\n', ',', ' '])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if list.is_empty() {
-        return Ok(());
-    }
-    // Persist into the global custom list (applies to this torrent on restart + all future ones).
-    if let Ok(mut c) = custom_trackers().lock() {
-        for tr in &list {
-            if !c.contains(tr) {
-                c.push(tr.clone());
-            }
-        }
-        let _ = std::fs::write(trackers_file(), c.join("\n"));
-    }
-    apply_trackers().await;
-    // Best-effort: also try to attach to the live torrent (works for paused/waiting ones).
-    if let Some(client) = ARIA2.get() {
-        let _ = client
-            .change_option(&gid, json!({ "bt-tracker": list.join(",") }))
-            .await;
-    }
-    Ok(())
 }
 
 fn grab_request() -> &'static Mutex<Option<String>> {
@@ -8244,37 +8085,6 @@ fn set_organize(enable: bool) {
     ORGANIZE.store(enable, Ordering::Relaxed);
 }
 
-// ---- BitTorrent tracker auto-update (P5) ----
-
-async fn fetch_and_apply_trackers() -> Result<usize, String> {
-    let url = "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt";
-    let txt = reqwest::get(url)
-        .await
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
-    let list: Vec<&str> = txt
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    let count = list.len();
-    if count == 0 {
-        return Err("empty tracker list".into());
-    }
-    if let Ok(mut a) = auto_trackers().lock() {
-        *a = list.iter().map(|s| s.to_string()).collect();
-    }
-    apply_trackers().await;
-    Ok(count)
-}
-
-#[tauri::command]
-async fn update_trackers() -> Result<usize, String> {
-    fetch_and_apply_trackers().await
-}
-
 /// Resolve a human-friendly file name from an aria2 task value.
 fn task_name(t: &Value) -> String {
     if let Some(title) = t
@@ -10038,7 +9848,7 @@ pub fn run() {
                 .map_err(|error| format!("DownMan scheduler database: {error}"))?;
             initialize_bridge_token()
                 .map_err(|error| format!("DownMan browser bridge: {error}"))?;
-            load_dl_dir();
+            load_download_dir();
             load_history();
             load_rules();
             load_categories();
