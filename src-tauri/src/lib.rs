@@ -7039,160 +7039,158 @@ fn set_speed_limit_state(on: bool, value: String) {
     }
 }
 
-/// Approve a queued download with the user's chosen name, folder, and timing.
-#[tauri::command]
-async fn confirm_pending(
-    id: String,
+fn confirm_pending_browser_local(
+    item: &Value,
+    url: &str,
+    filename: String,
+    dir: String,
+) -> Result<String, String> {
+    let path = item.get("localPath").and_then(Value::as_str).unwrap_or("");
+    import_browser_file(
+        path,
+        url,
+        if dir.trim().is_empty() {
+            None
+        } else {
+            Some(dir.as_str())
+        },
+        if filename.trim().is_empty() {
+            None
+        } else {
+            Some(filename.as_str())
+        },
+    )
+}
+
+async fn confirm_pending_authenticated(
+    id: &str,
     filename: String,
     dir: String,
     paused: bool,
 ) -> Result<String, String> {
-    let item = take_pending(&id)?;
-    let kind = item.get("kind").and_then(|k| k.as_str()).unwrap_or("");
-    let url = item
-        .get("url")
-        .and_then(|u| u.as_str())
-        .unwrap_or("")
-        .to_string();
-    if kind == "browser-local" {
-        let path = item
-            .get("localPath")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        return import_browser_file(
-            path,
-            &url,
-            if dir.trim().is_empty() {
+    let prepared = pending_auth_transfers()
+        .lock()
+        .map_err(|_| "authenticated confirmation registry is unavailable".to_string())?
+        .remove(id)
+        .ok_or_else(|| "authenticated download confirmation expired".to_string())?;
+    start_prepared_authenticated_transfer(
+        prepared,
+        if dir.trim().is_empty() {
+            None
+        } else {
+            Some(dir.as_str())
+        },
+        if filename.trim().is_empty() {
+            None
+        } else {
+            Some(filename.as_str())
+        },
+        paused,
+    )
+    .await
+}
+
+fn confirm_pending_media(
+    item: &Value,
+    filename: String,
+    dir: String,
+    paused: bool,
+    referer: Option<String>,
+) -> Result<String, String> {
+    let request = json!({
+        "schemaVersion": 2,
+        "candidates": item.get("mediaCandidates").cloned().unwrap_or_else(|| json!([])),
+    });
+    let candidates = media_candidates(&request)?;
+    start_media_candidates(
+        candidates,
+        MediaDownloadOptions {
+            format: item
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("best")
+                .to_string(),
+            referer,
+            cookies: item
+                .get("cookies")
+                .and_then(Value::as_str)
+                .map(String::from),
+            subs: item.get("subs").and_then(Value::as_bool).unwrap_or(false),
+            sponsorblock: item
+                .get("sponsorblock")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            out_dir: if dir.trim().is_empty() {
                 None
             } else {
-                Some(dir.as_str())
+                Some(dir)
             },
-            if filename.trim().is_empty() {
+            out_name: if filename.trim().is_empty() {
                 None
             } else {
-                Some(filename.as_str())
+                Some(filename)
             },
-        );
-    }
-    if kind == "browser-auth" {
-        let prepared = pending_auth_transfers()
-            .lock()
-            .map_err(|_| "authenticated confirmation registry is unavailable".to_string())?
-            .remove(&id)
-            .ok_or_else(|| "authenticated download confirmation expired".to_string())?;
-        return start_prepared_authenticated_transfer(
-            prepared,
-            if dir.trim().is_empty() {
-                None
-            } else {
-                Some(dir.as_str())
-            },
-            if filename.trim().is_empty() {
-                None
-            } else {
-                Some(filename.as_str())
-            },
+            elem: item
+                .get("mediaElem")
+                .and_then(Value::as_str)
+                .map(String::from),
             paused,
-        )
-        .await;
-    }
-    if url.is_empty() {
-        return Err("no url".into());
-    }
-    let referer = item
-        .get("referer")
-        .and_then(|r| r.as_str())
-        .map(String::from);
+            profile: profile_from_value(item.get("profile"))?,
+        },
+    )
+}
 
-    // Site/stream captures run through yt-dlp, honouring the chosen folder + name.
-    if kind == "media" {
-        let request = json!({
-            "schemaVersion": 2,
-            "candidates": item.get("mediaCandidates").cloned().unwrap_or_else(|| json!([])),
-        });
-        let candidates = media_candidates(&request)?;
-        return start_media_candidates(
-            candidates,
-            MediaDownloadOptions {
-                format: item
-                    .get("format")
-                    .and_then(|f| f.as_str())
-                    .unwrap_or("best")
-                    .to_string(),
-                referer,
-                cookies: item
-                    .get("cookies")
-                    .and_then(|c| c.as_str())
-                    .map(String::from),
-                subs: item.get("subs").and_then(|s| s.as_bool()).unwrap_or(false),
-                sponsorblock: item
-                    .get("sponsorblock")
-                    .and_then(|s| s.as_bool())
-                    .unwrap_or(false),
-                out_dir: if dir.trim().is_empty() {
-                    None
-                } else {
-                    Some(dir)
-                },
-                out_name: if filename.trim().is_empty() {
-                    None
-                } else {
-                    Some(filename)
-                },
-                elem: item
-                    .get("mediaElem")
-                    .and_then(|e| e.as_str())
-                    .map(String::from),
-                paused,
-                profile: profile_from_value(item.get("profile"))?,
+fn confirm_pending_site(
+    item: &Value,
+    url: String,
+    filename: String,
+    dir: String,
+    referer: Option<String>,
+) -> Result<String, String> {
+    start_site_download(
+        url,
+        MediaDownloadOptions {
+            format: item
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("best")
+                .to_string(),
+            referer,
+            cookies: item
+                .get("cookies")
+                .and_then(Value::as_str)
+                .map(String::from),
+            subs: item.get("subs").and_then(Value::as_bool).unwrap_or(false),
+            sponsorblock: item
+                .get("sponsorblock")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            out_dir: if dir.trim().is_empty() {
+                None
+            } else {
+                Some(dir)
             },
-        );
-    }
-    if kind == "site" || kind == "stream" {
-        let format = item
-            .get("format")
-            .and_then(|f| f.as_str())
-            .unwrap_or("best")
-            .to_string();
-        let cookies = item
-            .get("cookies")
-            .and_then(|c| c.as_str())
-            .map(String::from);
-        let subs = item.get("subs").and_then(|s| s.as_bool()).unwrap_or(false);
-        let sponsorblock = item
-            .get("sponsorblock")
-            .and_then(|s| s.as_bool())
-            .unwrap_or(false);
-        let out_dir = if dir.trim().is_empty() {
-            None
-        } else {
-            Some(dir)
-        };
-        let out_name = if filename.trim().is_empty() {
-            None
-        } else {
-            Some(filename)
-        };
-        return start_site_download(
-            url,
-            MediaDownloadOptions {
-                format,
-                referer,
-                cookies,
-                subs,
-                sponsorblock,
-                out_dir,
-                out_name,
-                elem: None,
-                paused: false,
-                profile: profile_from_value(item.get("profile"))?,
+            out_name: if filename.trim().is_empty() {
+                None
+            } else {
+                Some(filename)
             },
-        );
-    }
+            elem: None,
+            paused: false,
+            profile: profile_from_value(item.get("profile"))?,
+        },
+    )
+}
 
-    let mut opts = serde_json::Map::new();
-    // Resolve the destination folder, then pick a non-colliding name within it.
-    let tdir = if dir.trim().is_empty() {
+async fn confirm_pending_direct(
+    url: String,
+    filename: String,
+    dir: String,
+    paused: bool,
+    referer: Option<String>,
+) -> Result<String, String> {
+    let mut options = serde_json::Map::new();
+    let destination_dir = if dir.trim().is_empty() {
         download_dir()
     } else {
         std::path::PathBuf::from(dir.trim())
@@ -7202,25 +7200,61 @@ async fn confirm_pending(
     } else {
         filename.trim().to_string()
     };
-    let out = unique_out(&tdir, &base_name);
-    opts.insert("dir".into(), json!(tdir.display().to_string()));
-    opts.insert("out".into(), json!(out));
-    if let Some(r) = referer.filter(|r| !r.is_empty()) {
-        opts.insert("referer".into(), json!(r));
+    let output_name = unique_out(&destination_dir, &base_name);
+    options.insert("dir".into(), json!(destination_dir.display().to_string()));
+    options.insert("out".into(), json!(output_name));
+    if let Some(referer) = referer.filter(|referer| !referer.is_empty()) {
+        options.insert("referer".into(), json!(referer));
     }
     if paused {
-        opts.insert("pause".into(), json!("true"));
+        options.insert("pause".into(), json!("true"));
     }
     let gid = client()?
-        .add_uri(vec![url], Value::Object(opts))
+        .add_uri(vec![url], Value::Object(options))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| error.to_string())?;
     mark_download_added(&gid);
-    // The user chose a folder for this one — don't auto-organize it later.
-    if let Ok(mut s) = no_organize().lock() {
-        s.insert(gid.clone());
+    if let Ok(mut explicit_destinations) = no_organize().lock() {
+        explicit_destinations.insert(gid.clone());
     }
     Ok(gid)
+}
+
+/// Approve a queued download with the user's chosen name, folder, and timing.
+#[tauri::command]
+async fn confirm_pending(
+    id: String,
+    filename: String,
+    dir: String,
+    paused: bool,
+) -> Result<String, String> {
+    let item = take_pending(&id)?;
+    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+    let url = item
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if kind == "browser-local" {
+        return confirm_pending_browser_local(&item, &url, filename, dir);
+    }
+    if kind == "browser-auth" {
+        return confirm_pending_authenticated(&id, filename, dir, paused).await;
+    }
+    if url.is_empty() {
+        return Err("no url".into());
+    }
+    let referer = item
+        .get("referer")
+        .and_then(Value::as_str)
+        .map(String::from);
+    if kind == "media" {
+        return confirm_pending_media(&item, filename, dir, paused, referer);
+    }
+    if kind == "site" || kind == "stream" {
+        return confirm_pending_site(&item, url, filename, dir, referer);
+    }
+    confirm_pending_direct(url, filename, dir, paused, referer).await
 }
 
 #[tauri::command]
