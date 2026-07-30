@@ -6,6 +6,7 @@ mod collections;
 mod download_categories;
 mod download_queues;
 mod file_naming;
+mod history;
 mod media_policy;
 mod preflight;
 mod profiles;
@@ -42,6 +43,14 @@ use file_naming::{
 use file_naming::{
     bounded_output_filename, organize_path, output_filename_with_content_type, reserved,
     unique_out, unreserve,
+};
+#[cfg(test)]
+use history::{LifetimeStatsState, lifetime_stats_value, record_lifetime_entry};
+use history::{
+    collect_completed_gids, export_history, history, lifetime_stats, load_history,
+    load_history_limit, load_lifetime_stats, record_history as persist_history_record,
+    remove_from_history, reset_lifetime_stats_state, save_history, set_history_limit,
+    take_history_value, update_history,
 };
 use once_cell::sync::{Lazy, OnceCell};
 use profiles::DownloadProfile;
@@ -89,10 +98,6 @@ static AUX_PROCESSES: OnceCell<Mutex<HashSet<u32>>> = OnceCell::new();
 static APP: OnceCell<tauri::AppHandle> = OnceCell::new();
 /// Downloads awaiting the user's confirmation dialog.
 static PENDING: OnceCell<Mutex<Vec<Value>>> = OnceCell::new();
-/// Persisted history of completed downloads (survives restart).
-static HISTORY: OnceCell<Mutex<Vec<Value>>> = OnceCell::new();
-/// Lifetime aggregates survive history/list cleanup and only reset explicitly.
-static LIFETIME_STATS: OnceCell<Mutex<LifetimeStatsState>> = OnceCell::new();
 /// gids the user gave an explicit save folder — skip auto-organize for them.
 static NO_ORGANIZE: OnceCell<Mutex<HashSet<String>>> = OnceCell::new();
 /// Show the confirmation dialog for browser downloads (default on).
@@ -118,8 +123,6 @@ static BRIDGE_TOKEN: OnceCell<Mutex<String>> = OnceCell::new();
 static REMOTE_TOKEN: OnceCell<String> = OnceCell::new();
 /// URLs whose downloads came from the Site Grabber (kept out of the main lists).
 static GRABBED: OnceCell<Mutex<Value>> = OnceCell::new();
-/// Max completed downloads kept in history (0 = unlimited).
-static HISTORY_LIMIT: AtomicUsize = AtomicUsize::new(500);
 /// A pending "open the Site Grabber for this URL" request from the extension.
 static GRAB_REQUEST: OnceCell<Mutex<Option<String>>> = OnceCell::new();
 /// Watch the clipboard for copied download links (opt-in from Settings).
@@ -282,27 +285,6 @@ fn job_passwords() -> &'static Mutex<HashMap<String, String>> {
     JOB_PASSWORDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn history() -> &'static Mutex<Vec<Value>> {
-    HISTORY.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-struct StatBucket {
-    count: u64,
-    bytes: u64,
-}
-
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-struct LifetimeStatsState {
-    completed_count: u64,
-    completed_bytes: u64,
-    by_category: HashMap<String, StatBucket>,
-    by_day: HashMap<String, StatBucket>,
-    seen: HashSet<String>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 struct ResourceIdentity {
     size: Option<u64>,
@@ -336,10 +318,6 @@ struct SourceEditRecord {
     new_url: String,
     edited_at: u64,
     reused_partial: bool,
-}
-
-fn lifetime_stats_state() -> &'static Mutex<LifetimeStatsState> {
-    LIFETIME_STATS.get_or_init(|| Mutex::new(LifetimeStatsState::default()))
 }
 
 fn strong_etag(value: Option<&reqwest::header::HeaderValue>) -> Option<String> {
@@ -418,161 +396,6 @@ fn normalized_edit_url(value: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
-fn lifetime_stats_file() -> std::path::PathBuf {
-    state_dir().join(".downman-lifetime-stats.json")
-}
-
-fn save_lifetime_stats() {
-    std::fs::create_dir_all(state_dir()).ok();
-    if let Ok(stats) = lifetime_stats_state().lock()
-        && let Ok(s) = serde_json::to_string(&*stats)
-    {
-        let _ = std::fs::write(lifetime_stats_file(), s);
-    }
-}
-
-fn record_lifetime_entry(
-    stats: &mut LifetimeStatsState,
-    gid: &str,
-    bytes: u64,
-    category: &str,
-    completed_at_ms: u64,
-) -> bool {
-    if gid.is_empty() || !stats.seen.insert(gid.to_string()) {
-        return false;
-    }
-    stats.completed_count = stats.completed_count.saturating_add(1);
-    stats.completed_bytes = stats.completed_bytes.saturating_add(bytes);
-    let category_bucket = stats.by_category.entry(category.to_string()).or_default();
-    category_bucket.count = category_bucket.count.saturating_add(1);
-    category_bucket.bytes = category_bucket.bytes.saturating_add(bytes);
-    let day = (completed_at_ms / 86_400_000).to_string();
-    let day_bucket = stats.by_day.entry(day).or_default();
-    day_bucket.count = day_bucket.count.saturating_add(1);
-    day_bucket.bytes = day_bucket.bytes.saturating_add(bytes);
-    true
-}
-
-fn completion_category(rec: &Value) -> String {
-    if rec.get("dmKind").and_then(|v| v.as_str()) == Some("site") {
-        return "Video".to_string();
-    }
-    if rec.get("bittorrent").is_some() {
-        return "Torrents".to_string();
-    }
-    category_of(&task_name(rec)).0
-}
-
-fn record_lifetime_completion(rec: &Value) {
-    let gid = rec.get("gid").and_then(|v| v.as_str()).unwrap_or("");
-    let bytes = rec
-        .get("totalLength")
-        .and_then(|v| v.as_str())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    let completed_at = rec
-        .get("completedAt")
-        .and_then(|v| v.as_u64())
-        .unwrap_or_else(|| now_ms() as u64);
-    let category = completion_category(rec);
-    let changed = lifetime_stats_state()
-        .lock()
-        .map(|mut stats| record_lifetime_entry(&mut stats, gid, bytes, &category, completed_at))
-        .unwrap_or(false);
-    if changed {
-        save_lifetime_stats();
-    }
-}
-
-fn load_lifetime_stats() {
-    if let Ok(s) = std::fs::read_to_string(lifetime_stats_file())
-        && let Ok(saved) = serde_json::from_str::<LifetimeStatsState>(&s)
-    {
-        if let Ok(mut stats) = lifetime_stats_state().lock() {
-            *stats = saved;
-        }
-        return;
-    }
-    let existing = history().lock().map(|h| h.clone()).unwrap_or_default();
-    let mut seeded = LifetimeStatsState::default();
-    for rec in &existing {
-        let gid = rec.get("gid").and_then(|v| v.as_str()).unwrap_or("");
-        let bytes = rec
-            .get("totalLength")
-            .and_then(|v| v.as_str())
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        let completed_at = rec.get("completedAt").and_then(|v| v.as_u64()).unwrap_or(0);
-        let category = completion_category(rec);
-        record_lifetime_entry(&mut seeded, gid, bytes, &category, completed_at);
-    }
-    if let Ok(mut stats) = lifetime_stats_state().lock() {
-        *stats = seeded;
-    }
-    save_lifetime_stats();
-}
-
-fn lifetime_stats_value(stats: &LifetimeStatsState, now_ms_value: u64) -> Value {
-    let current_day = now_ms_value / 86_400_000;
-    let first_day = current_day.saturating_sub(6);
-    let mut last7 = StatBucket::default();
-    for (day, bucket) in &stats.by_day {
-        if day
-            .parse::<u64>()
-            .map(|d| d >= first_day && d <= current_day)
-            .unwrap_or(false)
-        {
-            last7.count = last7.count.saturating_add(bucket.count);
-            last7.bytes = last7.bytes.saturating_add(bucket.bytes);
-        }
-    }
-    let mut categories: Vec<Value> = stats
-        .by_category
-        .iter()
-        .map(|(category, bucket)| {
-            json!({
-                "category": category,
-                "count": bucket.count,
-                "bytes": bucket.bytes,
-            })
-        })
-        .collect();
-    categories.sort_by(|a, b| {
-        b.get("bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0)
-            .cmp(&a.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0))
-    });
-    json!({
-        "completedCount": stats.completed_count,
-        "completedBytes": stats.completed_bytes,
-        "last7Count": last7.count,
-        "last7Bytes": last7.bytes,
-        "byCategory": categories,
-    })
-}
-
-fn collect_completed_gids(records: &[Value], out: &mut HashSet<String>) {
-    for rec in records {
-        if rec.get("status").and_then(|v| v.as_str()) == Some("complete")
-            && let Some(gid) = rec
-                .get("gid")
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.is_empty())
-        {
-            out.insert(gid.to_string());
-        }
-    }
-}
-
-#[tauri::command]
-fn lifetime_stats() -> Value {
-    lifetime_stats_state()
-        .lock()
-        .map(|stats| lifetime_stats_value(&stats, now_ms() as u64))
-        .unwrap_or_else(|_| lifetime_stats_value(&LifetimeStatsState::default(), now_ms() as u64))
-}
-
 #[tauri::command]
 async fn reset_lifetime_stats() -> Value {
     let mut known_completed: HashSet<String> = HashSet::new();
@@ -588,48 +411,11 @@ async fn reset_lifetime_stats() -> Value {
     if let Ok(jobs) = site_jobs().lock() {
         collect_completed_gids(&jobs, &mut known_completed);
     }
-    if let Ok(mut stats) = lifetime_stats_state().lock() {
-        stats.completed_count = 0;
-        stats.completed_bytes = 0;
-        stats.by_category.clear();
-        stats.by_day.clear();
-        stats.seen.extend(known_completed);
-    }
-    save_lifetime_stats();
-    lifetime_stats()
+    reset_lifetime_stats_state(known_completed)
 }
 
 fn no_organize() -> &'static Mutex<HashSet<String>> {
     NO_ORGANIZE.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn history_file() -> std::path::PathBuf {
-    state_dir().join(".downman-history.json")
-}
-
-fn save_history() {
-    if let Ok(h) = history().lock()
-        && let Ok(s) = serde_json::to_string(&*h)
-    {
-        let _ = std::fs::write(history_file(), s);
-    }
-}
-
-fn load_history() {
-    if let Ok(s) = std::fs::read_to_string(history_file())
-        && let Ok(Value::Array(mut arr)) = serde_json::from_str::<Value>(&s)
-    {
-        // Purge stale magnet-metadata / superseded placeholders saved by older builds.
-        let before = arr.len();
-        arr.retain(|t| !is_superseded(t));
-        let changed = arr.len() != before;
-        if let Ok(mut h) = history().lock() {
-            *h = arr;
-        }
-        if changed {
-            save_history();
-        }
-    }
 }
 
 /// Apply each queue's rules: pause a stopped queue's members, cap concurrency and
@@ -888,122 +674,18 @@ fn run_on_done(action: &str) {
     }
 }
 
-fn record_history(mut rec: Value) {
-    if rec.get("addedAt").and_then(|v| v.as_u64()).unwrap_or(0) == 0
-        && let Some(added_at) = rec
-            .get("gid")
-            .and_then(|g| g.as_str())
-            .and_then(|gid| {
-                dl_meta()
-                    .lock()
-                    .ok()
-                    .and_then(|metadata| metadata.get(gid).map(|entry| entry.added_at))
-            })
-            .filter(|value| *value > 0)
-    {
-        rec["addedAt"] = json!(added_at);
-    }
-    record_lifetime_completion(&rec);
-    if let Ok(mut h) = history().lock() {
-        let gid = rec
-            .get("gid")
-            .and_then(|g| g.as_str())
-            .unwrap_or("")
-            .to_string();
-        if !gid.is_empty()
-            && !h
-                .iter()
-                .any(|x| x.get("gid").and_then(|g| g.as_str()) == Some(gid.as_str()))
-        {
-            h.insert(0, rec);
-            let limit = HISTORY_LIMIT.load(Ordering::Relaxed);
-            if limit > 0 && h.len() > limit {
-                h.truncate(limit);
-            }
-        }
-    }
-    save_history();
-}
-
-fn update_history<F: FnOnce(&mut Value)>(gid: &str, f: F) {
-    if let Ok(mut h) = history().lock()
-        && let Some(j) = h
-            .iter_mut()
-            .find(|x| x.get("gid").and_then(|g| g.as_str()) == Some(gid))
-    {
-        f(j);
-    }
-    save_history();
-}
-
-/// Remove a gid from history; returns its file path if it was present.
-fn remove_from_history(gid: &str) -> Option<String> {
-    let mut path = None;
-    if let Ok(mut h) = history().lock()
-        && let Some(pos) = h
-            .iter()
-            .position(|x| x.get("gid").and_then(|g| g.as_str()) == Some(gid))
-    {
-        path = h[pos]
-            .get("files")
-            .and_then(|f| f.get(0))
-            .and_then(|f| f.get("path"))
-            .and_then(|p| p.as_str())
-            .map(String::from);
-        h.remove(pos);
-    }
-    save_history();
-    path
-}
-
-/// Remove a gid from history, returning its full record (all files + torrent
-/// metadata) if it was present.
-fn take_history_value(gid: &str) -> Option<Value> {
-    let mut out = None;
-    if let Ok(mut h) = history().lock()
-        && let Some(pos) = h
-            .iter()
-            .position(|x| x.get("gid").and_then(|g| g.as_str()) == Some(gid))
-    {
-        out = Some(h.remove(pos));
-    }
-    save_history();
-    out
-}
-
-fn history_limit_file() -> std::path::PathBuf {
-    state_dir().join(".downman-histlimit")
-}
-
-fn load_history_limit() {
-    if let Ok(s) = std::fs::read_to_string(history_limit_file())
-        && let Ok(n) = s.trim().parse::<usize>()
-    {
-        HISTORY_LIMIT.store(n, Ordering::Relaxed);
-    }
-}
-
-/// Set how many completed downloads to keep in history (0 = unlimited).
-#[tauri::command]
-fn set_history_limit(limit: usize) -> Result<(), String> {
-    HISTORY_LIMIT.store(limit, Ordering::Relaxed);
-    let _ = std::fs::write(history_limit_file(), limit.to_string());
-    if limit > 0
-        && let Ok(mut h) = history().lock()
-        && h.len() > limit
-    {
-        h.truncate(limit);
-    }
-    save_history();
-    Ok(())
-}
-
-fn csv_field(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+fn record_history(rec: Value) {
+    let added_at = if rec.get("addedAt").and_then(Value::as_u64).unwrap_or(0) == 0 {
+        rec.get("gid").and_then(Value::as_str).and_then(|gid| {
+            dl_meta()
+                .lock()
+                .ok()
+                .and_then(|metadata| metadata.get(gid).map(|entry| entry.added_at))
+        })
     } else {
-        s.to_string()
-    }
+        None
+    };
+    persist_history_record(rec, added_at);
 }
 
 /// Import a list of URLs, adding each as a new download. Returns counts.
@@ -1084,38 +766,6 @@ async fn import_urls(urls: Vec<String>, options: Value) -> Result<Value, String>
         }
     }
     Ok(json!({ "added": added, "skipped": skipped, "failed": failed }))
-}
-
-/// Write the completed-download history to `path` as CSV or JSON.
-#[tauri::command]
-fn export_history(path: String, format: String) -> Result<(), String> {
-    let hist = history().lock().map(|h| h.clone()).unwrap_or_default();
-    let content = if format == "csv" {
-        let mut out = String::from("name,status,size_bytes,completed_at_ms,url\n");
-        for t in &hist {
-            let name = task_name(t);
-            let status = t.get("status").and_then(|s| s.as_str()).unwrap_or("");
-            let size = t.get("totalLength").and_then(|s| s.as_str()).unwrap_or("0");
-            let ts = t
-                .get("completedAt")
-                .and_then(|c| c.as_u64())
-                .map(|n| n.to_string())
-                .unwrap_or_default();
-            let url = url_of_task(t);
-            out.push_str(&format!(
-                "{},{},{},{},{}\n",
-                csv_field(&name),
-                csv_field(status),
-                csv_field(size),
-                csv_field(&ts),
-                csv_field(&url)
-            ));
-        }
-        out
-    } else {
-        serde_json::to_string_pretty(&Value::Array(hist)).map_err(|e| e.to_string())?
-    };
-    std::fs::write(&path, content).map_err(|e| e.to_string())
 }
 
 // ---- Run an action when a download finishes (none | reveal | open | run) ----
