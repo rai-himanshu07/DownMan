@@ -27,6 +27,7 @@ mod search;
 mod settings;
 mod site_grabber;
 mod site_jobs;
+mod snapshot;
 mod state_db;
 mod subscriptions;
 mod system;
@@ -135,6 +136,7 @@ use site_grabber::{
     grabber_start, load_grabbed,
 };
 use site_jobs::{site_cancelled, site_jobs, site_processes, update_site_job};
+use snapshot::{SnapshotInputs, build_snapshot, collapse_retry_predecessors};
 use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::io::{Read, Write};
@@ -3691,140 +3693,6 @@ fn list_formats(
     fetch_formats(url, referer, cookies)
 }
 
-/// Re-attach aria2's full file list to completed torrents in history. Older
-/// builds collapsed multi-file torrents to a single entry; match the live
-/// torrent (active/waiting/stopped) by info hash and restore the real list.
-fn enrich_torrent_history(history: &mut Value, live: &[&Value]) {
-    use std::collections::HashMap;
-    let mut by_hash: HashMap<String, Value> = HashMap::new();
-    for group in live {
-        if let Some(arr) = group.as_array() {
-            for t in arr {
-                if t.get("bittorrent").is_none() {
-                    continue;
-                }
-                let n = t
-                    .get("files")
-                    .and_then(|f| f.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                if n <= 1 {
-                    continue;
-                }
-                if let Some(h) = t.get("infoHash").and_then(|h| h.as_str())
-                    && let Some(files) = t.get("files").cloned()
-                {
-                    by_hash.entry(h.to_string()).or_insert(files);
-                }
-            }
-        }
-    }
-    if by_hash.is_empty() {
-        return;
-    }
-    if let Some(arr) = history.as_array_mut() {
-        for h in arr.iter_mut() {
-            if h.get("bittorrent").is_none() {
-                continue;
-            }
-            let cur = h
-                .get("files")
-                .and_then(|f| f.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            if cur > 1 {
-                continue;
-            }
-            if let Some(hash) = h.get("infoHash").and_then(|s| s.as_str()).map(String::from)
-                && let Some(files) = by_hash.get(&hash)
-            {
-                h["files"] = files.clone();
-            }
-        }
-    }
-}
-
-/// Flag completed downloads whose file has been deleted or moved on disk, so the
-/// UI can show them as missing instead of pretending they're still there.
-fn mark_missing(arr: &mut Value) {
-    if let Some(a) = arr.as_array_mut() {
-        for t in a.iter_mut() {
-            if t.get("status").and_then(|s| s.as_str()) != Some("complete") {
-                continue;
-            }
-            let path = t
-                .get("files")
-                .and_then(|f| f.as_array())
-                .and_then(|f| f.first())
-                .and_then(|f| f.get("path"))
-                .and_then(|p| p.as_str())
-                .unwrap_or("");
-            if path.len() > 1
-                && std::path::Path::new(path).is_absolute()
-                && !std::path::Path::new(path).exists()
-            {
-                t["dmMissing"] = json!(true);
-            }
-        }
-    }
-}
-
-/// Apply re-download overlays to a task array: while a re-download runs, show the
-/// real filename instead of the `.dm-new` temp.
-fn overlay_redl(arr: &mut Value, targets: &HashMap<String, (String, String)>) {
-    if let Some(a) = arr.as_array_mut() {
-        for task in a.iter_mut() {
-            let gid = match task.get("gid").and_then(|g| g.as_str()) {
-                Some(g) => g.to_string(),
-                None => continue,
-            };
-            if let Some((final_path, _)) = targets.get(&gid)
-                && let Some(f0) = task
-                    .get_mut("files")
-                    .and_then(|f| f.as_array_mut())
-                    .and_then(|f| f.get_mut(0))
-            {
-                f0["path"] = json!(final_path);
-            }
-        }
-    }
-}
-
-fn collapse_retry_predecessors(stopped: &mut Value, live: &[&Value]) -> Vec<String> {
-    let mut successor_urls: HashSet<String> = live
-        .iter()
-        .filter_map(|group| group.as_array())
-        .flatten()
-        .map(url_of_task)
-        .filter(|url| !url.is_empty())
-        .collect();
-    let Some(tasks) = stopped.as_array_mut() else {
-        return Vec::new();
-    };
-    successor_urls.extend(
-        tasks
-            .iter()
-            .filter(|task| task.get("status").and_then(|value| value.as_str()) != Some("error"))
-            .map(url_of_task)
-            .filter(|url| !url.is_empty()),
-    );
-    let mut seen_failed_urls = HashSet::new();
-    let mut removed = Vec::new();
-    tasks.retain(|task| {
-        if task.get("status").and_then(|value| value.as_str()) != Some("error") {
-            return true;
-        }
-        let url = url_of_task(task);
-        let keep =
-            !url.is_empty() && !successor_urls.contains(&url) && seen_failed_urls.insert(url);
-        if !keep && let Some(gid) = task.get("gid").and_then(|value| value.as_str()) {
-            removed.push(gid.to_string());
-        }
-        keep
-    });
-    removed
-}
-
 #[tauri::command]
 async fn snapshot() -> Result<Snapshot, String> {
     let c = client()?;
@@ -3835,8 +3703,6 @@ async fn snapshot() -> Result<Snapshot, String> {
     let site = Value::Array(site_jobs().lock().map(|j| j.clone()).unwrap_or_default());
     let pending = Value::Array(pending().lock().map(|j| j.clone()).unwrap_or_default());
     let history = history().lock().map(|j| j.clone()).unwrap_or_default();
-    let mut history = Value::Array(history);
-    enrich_torrent_history(&mut history, &[&active, &waiting, &stopped]);
     let retry_predecessors = collapse_retry_predecessors(&mut stopped, &[&active, &waiting, &site]);
     let mut removed_metadata = false;
     for gid in retry_predecessors {
@@ -3862,68 +3728,21 @@ async fn snapshot() -> Result<Snapshot, String> {
             }
         }
     }
-    // Inject DL_META fields (checksum, verify status) into each task so the
-    // frontend can show verification badges without a separate API call.
-    let meta_map = dl_meta().lock().ok().map(|m| m.clone()).unwrap_or_default();
-    fn inject_meta(arr: &mut Value, meta: &HashMap<String, DlMeta>) {
-        if let Some(a) = arr.as_array_mut() {
-            for t in a.iter_mut() {
-                if let Some(gid) = t.get("gid").and_then(|g| g.as_str()).map(|s| s.to_string())
-                    && let Some(m) = meta.get(&gid)
-                {
-                    t["dmChecksum"] = json!(m.checksum);
-                    t["dmVerify"] = json!(m.verify);
-                    t["dmOnComplete"] = json!(m.oncomplete_action);
-                    t["dmProfileId"] = json!(m.profile_id);
-                    if let Some(profile) = &m.profile_snapshot {
-                        t["dmProfile"] = json!(profile);
-                    }
-                    t["dmSchedule"] = json!(m.schedule);
-                    t["dmNetworkOverride"] = json!(m.network_override);
-                    if m.added_at > 0 {
-                        t["addedAt"] = json!(m.added_at);
-                    }
-                }
-            }
-        }
-    }
-    let mut active = active;
-    let mut waiting = waiting;
-    inject_meta(&mut active, &meta_map);
-    inject_meta(&mut waiting, &meta_map);
-    inject_meta(&mut stopped, &meta_map);
-    inject_meta(&mut history, &meta_map);
-    // While a re-download runs, show the real filename instead of the .dm-new temp.
-    let redl_t = redl_target()
+    let metadata = dl_meta()
         .lock()
         .ok()
-        .map(|m| m.clone())
+        .map(|map| map.clone())
         .unwrap_or_default();
-    overlay_redl(&mut active, &redl_t);
-    overlay_redl(&mut waiting, &redl_t);
-    // Badge tasks the auto-retry loop is nursing ("retry n/3" in the UI); the map
-    // entry disappears on success, and counts past 3 mean we gave up (no badge).
-    let rmap = retries().lock().ok().map(|m| m.clone()).unwrap_or_default();
-    if !rmap.is_empty() {
-        fn inject_retry(arr: &mut Value, rmap: &HashMap<String, u32>) {
-            if let Some(a) = arr.as_array_mut() {
-                for t in a.iter_mut() {
-                    let url = url_of_task(t);
-                    if let Some(n) = rmap.get(&url).filter(|n| **n <= 3) {
-                        t["dmRetry"] = json!(n);
-                    }
-                }
-            }
-        }
-        inject_retry(&mut active, &rmap);
-        inject_retry(&mut waiting, &rmap);
-        inject_retry(&mut stopped, &rmap);
-    }
-    // Flag completed downloads whose file was deleted/moved so they don't look live.
-    let mut site = site;
-    mark_missing(&mut stopped);
-    mark_missing(&mut site);
-    mark_missing(&mut history);
+    let redownload_targets = redl_target()
+        .lock()
+        .ok()
+        .map(|targets| targets.clone())
+        .unwrap_or_default();
+    let retry_map = retries()
+        .lock()
+        .ok()
+        .map(|retries| retries.clone())
+        .unwrap_or_default();
     let queues = queues()
         .lock()
         .map(|q| q.clone())
@@ -3934,19 +3753,22 @@ async fn snapshot() -> Result<Snapshot, String> {
         .lock()
         .map(|g| g.clone().map(Value::String).unwrap_or(Value::Null))
         .unwrap_or(Value::Null);
-    Ok(Snapshot {
+    Ok(build_snapshot(SnapshotInputs {
         active,
         waiting,
         stopped,
         stat,
         site,
         pending,
-        history,
+        history: Value::Array(history),
         queues,
         queue_map,
         grabbed,
         grab_request,
-    })
+        metadata,
+        redownload_targets,
+        retries: retry_map,
+    }))
 }
 
 #[tauri::command]
