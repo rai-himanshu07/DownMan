@@ -9,6 +9,7 @@ mod download_queues;
 mod file_naming;
 mod history;
 mod media_policy;
+mod pending;
 mod preflight;
 mod profiles;
 mod routing;
@@ -59,6 +60,7 @@ use history::{
     take_history_value, update_history,
 };
 use once_cell::sync::{Lazy, OnceCell};
+use pending::{pending, remove_pending, take_pending, update_pending};
 use profiles::DownloadProfile;
 use rand::RngExt;
 use regex::Regex;
@@ -102,8 +104,6 @@ static TAKEOVER_DIAGNOSTICS: OnceCell<Mutex<VecDeque<Value>>> = OnceCell::new();
 /// Process groups for legacy ffmpeg HLS downloads, so Quit cannot orphan them.
 static AUX_PROCESSES: OnceCell<Mutex<HashSet<u32>>> = OnceCell::new();
 static APP: OnceCell<tauri::AppHandle> = OnceCell::new();
-/// Downloads awaiting the user's confirmation dialog.
-static PENDING: OnceCell<Mutex<Vec<Value>>> = OnceCell::new();
 /// gids the user gave an explicit save folder — skip auto-organize for them.
 static NO_ORGANIZE: OnceCell<Mutex<HashSet<String>>> = OnceCell::new();
 /// Show the confirmation dialog for browser downloads (default on).
@@ -1331,20 +1331,6 @@ fn history_path(gid: &str) -> Option<String> {
                     .map(String::from)
             })
     })
-}
-
-fn pending() -> &'static Mutex<Vec<Value>> {
-    PENDING.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn update_pending<F: FnOnce(&mut Value)>(id: &str, f: F) {
-    if let Ok(mut jobs) = pending().lock()
-        && let Some(j) = jobs
-            .iter_mut()
-            .find(|j| j.get("id").and_then(|g| g.as_str()) == Some(id))
-    {
-        f(j);
-    }
 }
 
 fn focus_main() {
@@ -7158,14 +7144,7 @@ async fn confirm_pending(
     dir: String,
     paused: bool,
 ) -> Result<String, String> {
-    let item = {
-        let mut p = pending().lock().map_err(|_| "lock")?;
-        let idx = p
-            .iter()
-            .position(|x| x.get("id").and_then(|i| i.as_str()) == Some(id.as_str()))
-            .ok_or("not found")?;
-        p.remove(idx)
-    };
+    let item = take_pending(&id)?;
     let kind = item.get("kind").and_then(|k| k.as_str()).unwrap_or("");
     let url = item
         .get("url")
@@ -7343,9 +7322,7 @@ async fn confirm_pending(
 
 #[tauri::command]
 fn cancel_pending(id: String) {
-    if let Ok(mut p) = pending().lock() {
-        p.retain(|x| x.get("id").and_then(|i| i.as_str()) != Some(id.as_str()));
-    }
+    remove_pending(&id);
     if let Ok(mut transfers) = pending_auth_transfers().lock() {
         transfers.remove(&id);
     }
