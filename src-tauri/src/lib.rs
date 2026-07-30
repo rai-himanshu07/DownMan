@@ -14,6 +14,7 @@ mod file_naming;
 mod history;
 mod media_policy;
 mod media_progress;
+mod media_routing;
 mod pending;
 mod preflight;
 mod profiles;
@@ -97,6 +98,10 @@ use media_progress::{
 };
 #[cfg(test)]
 use media_progress::{media_payload_issue_from_prefix, ytdlp_out_stem};
+use media_routing::{
+    MediaCandidate, MediaDownloadOptions, decide_media_route, media_candidates,
+    retryable_media_transport_error, unwrap_media_url,
+};
 use once_cell::sync::{Lazy, OnceCell};
 use pending::{pending, remove_pending, take_pending, update_pending};
 use profiles::DownloadProfile;
@@ -1347,92 +1352,6 @@ async fn probe_url(url: String, referer: Option<String>) -> (Option<String>, u64
     )
 }
 
-/// HEAD the URL and report whether the server serves media/binary content. Used as a
-/// content-type safety net for extensionless URLs (no file suffix to match on).
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct MediaCandidate {
-    url: String,
-    kind: String,
-    content_type: Option<String>,
-}
-
-#[derive(Clone)]
-struct MediaDownloadOptions {
-    format: String,
-    referer: Option<String>,
-    cookies: Option<String>,
-    subs: bool,
-    sponsorblock: bool,
-    out_dir: Option<String>,
-    out_name: Option<String>,
-    elem: Option<String>,
-    paused: bool,
-    profile: DownloadProfile,
-}
-
-fn media_candidate(value: &Value) -> Option<MediaCandidate> {
-    if value
-        .get("partial")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    let url = value.get("url").and_then(|v| v.as_str())?.trim();
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return None;
-    }
-    let kind = match value.get("kind").and_then(|v| v.as_str()).unwrap_or("file") {
-        "manifest" | "stream" => "manifest",
-        "page" | "site" => "page",
-        _ => "file",
-    };
-    Some(MediaCandidate {
-        url: url.to_string(),
-        kind: kind.to_string(),
-        content_type: value
-            .get("contentType")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase),
-    })
-}
-
-fn media_candidates(value: &Value) -> Result<Vec<MediaCandidate>, String> {
-    if value.get("schemaVersion").and_then(|v| v.as_u64()) != Some(2) {
-        return Err("unsupported media resolver schema".into());
-    }
-    let raw = value
-        .get("candidates")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "media resolver sent no candidates".to_string())?;
-    let selected = value
-        .get("selectedIndex")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize);
-    if let Some(index) = selected {
-        let candidate = raw
-            .get(index)
-            .and_then(media_candidate)
-            .ok_or_else(|| "selected media source is unavailable".to_string())?;
-        return Ok(vec![candidate]);
-    }
-    let mut seen = HashSet::new();
-    let candidates: Vec<MediaCandidate> = raw
-        .iter()
-        .filter_map(media_candidate)
-        .filter(|candidate| seen.insert(candidate.url.clone()))
-        .take(8)
-        .collect();
-    if candidates.is_empty() {
-        Err("media resolver found no usable source".into())
-    } else {
-        Ok(candidates)
-    }
-}
-
 fn queue_browser_file(path: &str, source_url: &str) -> Result<String, String> {
     let source = browser_import_source(path)?;
     let name = source
@@ -2113,52 +2032,6 @@ fn fetch_formats(
 /// Download from a site/page/stream via yt-dlp, tracking progress as a pseudo-task.
 /// Unwrap a media viewer link (<host>/media?url=<encoded file>)
 /// to the real file URL.
-fn unwrap_media_url(url: &str) -> String {
-    if let Some(pos) = url.find("/media?url=") {
-        let enc = url[pos + "/media?url=".len()..]
-            .split('&')
-            .next()
-            .unwrap_or("");
-        let dec = percent_decode(enc);
-        if dec.starts_with("http") {
-            return dec;
-        }
-    }
-    url.to_string()
-}
-
-fn retryable_media_transport_error(message: &str) -> bool {
-    let message = message.to_lowercase();
-    message.contains("curl: (35)")
-        || message.contains("ssl/tls handshake failure")
-        || message.contains("error in the pull function")
-        || message.contains("connection reset by peer")
-}
-
-fn decide_media_route(candidate: &MediaCandidate, options: &MediaDownloadOptions) -> Routing {
-    let candidate = candidate.clone();
-    let fallback_route = if candidate.kind == "page" || candidate.kind == "manifest" {
-        Route::Ytdlp
-    } else {
-        Route::Aria2
-    };
-    let elem = options.elem.clone();
-    let referer = options.referer.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let routing = tauri::async_runtime::block_on(decide_route(
-            &candidate.url,
-            &candidate.kind,
-            elem.as_deref(),
-            false,
-            candidate.content_type.as_deref(),
-            referer.as_deref(),
-        ));
-        let _ = tx.send(routing);
-    });
-    rx.recv().unwrap_or_else(|_| Routing::just(fallback_route))
-}
-
 fn start_direct_media(
     candidate: &MediaCandidate,
     options: &MediaDownloadOptions,
