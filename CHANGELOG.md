@@ -5,6 +5,50 @@ All notable changes to DownMan are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] — 2026-08-16
+
+### Added
+
+- Group Site Grabs by crawl session. The Site Grabs view shows a parent row that
+  expands to the on-disk site structure or a flat file list, with pause, retry,
+  remove, delete, and open-folder actions. Older grabs without a session id are
+  recovered from `SiteGrab/<host>` and the grabbed-URL map.
+- Collect files from the page already open in the browser. "Grab files from this
+  page" now sends the images and direct file links present in the rendered
+  document, so pages that build their URLs in JavaScript no longer depend on a
+  fresh server-side crawl. The extension only reports URLs; DownMan still
+  performs every download, and typed URLs still crawl as before.
+
+### Changed
+
+- Move About & diagnostics from the sidebar into a Settings tab, and collapse the
+  Discovery group (Follows, Library) so the sidebar stays short.
+- Show the number of unread Review Inbox items next to Follows.
+
+### Fixed
+
+- Keep an explicitly chosen destination when a download is retried. The
+  replacement job inherits the original folder instead of being auto-sorted into
+  a category folder, so retried Site Grab files stay inside their site tree.
+- Preserve checksum, profile snapshot, schedule, and on-complete metadata when a
+  retry resolves to a download that is already queued.
+- Keep a retried download visible in place instead of removing its row and
+  re-adding it after the next poll.
+- Retry only the failed files in a site grab instead of probing every child.
+- Release a download's explicit-destination marker when it leaves the list.
+- Handle rate limiting during a site grab. A `429`/`503` reply is retried once
+  after the site's `Retry-After` delay, the rest of that crawl is slowed to match,
+  and the message explains the wait instead of reporting a bare status code.
+  Sign-in responses now say that cookies can be supplied under Advanced.
+- Report a readable message when a window has no engine to call, instead of
+  surfacing an internal `invoke` type error.
+
+### Packaging
+
+- The bridge protocol is now version 4. `POST /grab` accepts an optional list of
+  file URLs read from the rendered page; older connectors that omit it continue
+  to work and fall back to the crawl.
+
 ## [1.3.0] — 2026-07-30
 
 ### Added

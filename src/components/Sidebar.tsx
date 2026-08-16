@@ -1,4 +1,4 @@
-import { type ReactElement, useState } from "react";
+import { type ReactElement, useEffect, useState } from "react";
 import clsx from "clsx";
 import { useStore, View } from "../store";
 import { api } from "../lib/api";
@@ -16,6 +16,21 @@ const items: { id: View; label: string; Icon: (p: { className?: string }) => Rea
 export default function Sidebar() {
   const { view, setView, connected, categories, categoryFilter, selectCategory, queues, queueFilter, selectQueue } = useStore();
   const [catsOpen, setCatsOpen] = useState(() => localStorage.getItem("dm-cats-open") === "1");
+  const [discoveryOpen, setDiscoveryOpen] = useState(() => localStorage.getItem("dm-discovery-open") !== "0");
+  const [reviewCount, setReviewCount] = useState(0);
+
+  useEffect(() => {
+    let disposed = false;
+    const load = () => {
+      api.reviewInboxPage(0, 1, "new")
+        .then((page) => { if (!disposed) setReviewCount(page.total); })
+        .catch(() => {});
+    };
+    load();
+    const timer = window.setInterval(load, 30000);
+    return () => { disposed = true; window.clearInterval(timer); };
+  }, [view]);
+
   return (
     <aside className="relative z-10 w-60 shrink-0 h-full flex flex-col px-3 py-3 gap-1 border-r border-white/10 bg-ink-900/90 overflow-y-auto">
       <div className="mx-1 mb-3 pb-3 border-b border-white/10">
@@ -42,15 +57,27 @@ export default function Sidebar() {
         </button>
       ))}
 
-      <div className="px-3 pt-4 pb-1 text-[10px] font-mono uppercase text-slate-600">Discovery</div>
-      <button type="button" className={clsx("nav-item w-full text-left", view === "follows" && "active")} onClick={() => setView("follows")}>
-        <I.Globe className="w-[18px] h-[18px]" />
-        Follows
+      <button
+        className="w-full flex items-center gap-1.5 px-3 pt-4 pb-1 text-[10px] font-mono uppercase text-slate-600 hover:text-slate-400 transition-colors"
+        onClick={() => setDiscoveryOpen((o) => { const n = !o; localStorage.setItem("dm-discovery-open", n ? "1" : "0"); return n; })}
+      >
+        <I.Down className={clsx("w-3 h-3 transition-transform", !discoveryOpen && "-rotate-90")} />
+        <span className="flex-1 text-left">Discovery</span>
+        {!discoveryOpen && reviewCount > 0 && <ReviewBadge count={reviewCount} />}
       </button>
-      <button type="button" className={clsx("nav-item w-full text-left", view === "library" && "active")} onClick={() => setView("library")}>
-        <I.Folder className="w-[18px] h-[18px]" />
-        Library
-      </button>
+      {discoveryOpen && (
+        <>
+          <button type="button" className={clsx("nav-item w-full text-left", view === "follows" && "active")} onClick={() => setView("follows")}>
+            <I.Globe className="w-[18px] h-[18px]" />
+            Follows
+            {reviewCount > 0 && <ReviewBadge count={reviewCount} />}
+          </button>
+          <button type="button" className={clsx("nav-item w-full text-left", view === "library" && "active")} onClick={() => setView("library")}>
+            <I.Folder className="w-[18px] h-[18px]" />
+            Library
+          </button>
+        </>
+      )}
 
       {categories.length > 0 && (
         <>
@@ -111,11 +138,17 @@ export default function Sidebar() {
         Site Grabs
       </button>
       <div className="flex-1" />
-      <div className="mx-2 mb-2 border-t border-white/10" />
-      <button type="button" className={clsx("nav-item w-full text-left", view === "about" && "active")} onClick={() => setView("about" as typeof view)}>
-        <I.Logo className="w-[18px] h-[18px]" />
-        About &amp; diagnostics
-      </button>
     </aside>
+  );
+}
+
+function ReviewBadge({ count }: { count: number }) {
+  return (
+    <span
+      className="ml-auto shrink-0 text-[10px] font-mono px-1.5 py-0.5 rounded-sm bg-aurora-500/20 text-aurora-300"
+      title={`${count} new item${count === 1 ? "" : "s"} in the review inbox`}
+    >
+      {count > 99 ? "99+" : count}
+    </span>
   );
 }

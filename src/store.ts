@@ -1,17 +1,16 @@
 import { create } from "zustand";
-import { api, Aria2Task, PendingItem, Snapshot, taskName, CategoryDef, Queue } from "./lib/api";
+import { api, Aria2Task, GrabRequest, PendingItem, Snapshot, taskName, CategoryDef, Queue } from "./lib/api";
 import { toast } from "./lib/toast";
 import { playDing } from "./lib/sound";
 import { migrateTheme } from "./lib/theme";
 
 migrateTheme();
 
-export type View = "all" | "active" | "unfinished" | "completed" | "media" | "sitegrab" | "torrents" | "follows" | "library" | "settings" | "stats" | "about";
+export type View = "all" | "active" | "unfinished" | "completed" | "media" | "sitegrab" | "torrents" | "follows" | "library" | "settings" | "stats";
 export type Category = "video" | "audio" | "image" | "doc" | "archive" | "torrent" | "other";
 
 const organized = new Set<string>();
 const statusOverrides = new Map<string, { status: Aria2Task["status"]; expiresAt: number }>();
-const replacingGids = new Set<string>();
 
 // Track which failed downloads we've already surfaced so each failure toasts once.
 const toastedErrors = new Set<string>();
@@ -103,7 +102,7 @@ interface State {
   typeFilter: string;
   liveBg: boolean;
   grabbed: Record<string, boolean>;
-  grabRequest: string | null;
+  grabRequest: GrabRequest | null;
   selected: Set<string>;
   setView: (v: View) => void;
   setQuery: (q: string) => void;
@@ -209,14 +208,17 @@ export const useStore = create<State>((set) => ({
   retryTask: async (gid, cookies) => {
     const previous = useStore.getState().tasks.find((task) => task.gid === gid);
     if (!previous) return;
-    replacingGids.add(gid);
-    set((state) => ({ tasks: state.tasks.filter((task) => task.gid !== gid) }));
+    // Keep the row in place while the engine swaps it for a fresh gid.
+    statusOverrides.set(gid, { status: "waiting", expiresAt: Date.now() + 5000 });
+    set((state) => ({
+      tasks: state.tasks.map((task) => task.gid === gid ? { ...task, status: "waiting", errorMessage: "" } : task),
+    }));
     try {
       await api.retryDownload(gid, cookies);
       await useStore.getState().poll();
     } catch (error) {
-      replacingGids.delete(gid);
-      set((state) => ({ tasks: state.tasks.some((task) => task.gid === gid) ? state.tasks : [...state.tasks, previous] }));
+      statusOverrides.delete(gid);
+      set((state) => ({ tasks: state.tasks.map((task) => task.gid === gid ? previous : task) }));
       throw error;
     }
   },
@@ -228,7 +230,7 @@ export const useStore = create<State>((set) => ({
       // History is the source of truth for completed items; drop live duplicates.
       const live = [...s.active, ...s.waiting, ...(s.site ?? []), ...s.stopped].filter((t) => !histGids.has(t.gid));
       const now = Date.now();
-      const allTasks = [...live, ...history].filter((task) => !replacingGids.has(task.gid)).map((task) => {
+      const allTasks = [...live, ...history].map((task) => {
         const override = statusOverrides.get(task.gid);
         if (!override) return task;
         if (task.status === override.status || override.expiresAt <= now) {
@@ -239,8 +241,6 @@ export const useStore = create<State>((set) => ({
       });
       surfaceErrors(allTasks);
       surfaceCompletions(allTasks);
-      const present = new Set(allTasks.map((task) => task.gid));
-      for (const gid of [...replacingGids]) if (!present.has(gid)) replacingGids.delete(gid);
       set({
         tasks: allTasks,
         pending: s.pending ?? [],

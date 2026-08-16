@@ -6,7 +6,7 @@ import { I } from "./icons";
 
 export default function TopBar({ onAdd, onGrab }: { onAdd: () => void; onGrab: () => void }) {
   const { query, setQuery, stat, listMode, setListMode, view, setView } = useStore();
-  const viewLabel = view === "sitegrab" ? "Site grabs" : view === "torrents" ? "Torrents" : view === "about" ? "Diagnostics" : view[0].toUpperCase() + view.slice(1);
+  const viewLabel = view === "sitegrab" ? "Site grabs" : view === "torrents" ? "Torrents" : view[0].toUpperCase() + view.slice(1);
   return (
     <header className="h-16 shrink-0 flex items-center gap-3 px-4 border-b border-white/10 bg-ink-900/85">
       <div className="hidden xl:block w-24 shrink-0">

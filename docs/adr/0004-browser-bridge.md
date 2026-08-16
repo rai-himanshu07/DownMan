@@ -56,3 +56,18 @@ The paired bridge also exposes opt-in `POST /takeover` and `GET /takeover/status
 browser downloads. These routes carry bounded one-shot request context, resolve MV3 worker restart
 races, and fail back to browser ownership. Their credential scope, validation order, and persistence
 constraints are defined by [ADR-0016](0016-ephemeral-authenticated-browser-takeover.md).
+
+## Update (2026-08-15)
+
+`POST /grab` accepts an optional `urls` array alongside the page URL. The content
+script reads images and direct file links from the **rendered** document, which is
+the only place URLs built by JavaScript exist, and the background script forwards
+them. DownMan adopts that list as a ready Site Grabber result instead of
+re-fetching the page, so a page the browser has already rendered is not crawled
+again and cannot be rate-limited a second time.
+
+The boundary from [ADR-0013](0013-host-agnostic-media-resolver.md) is unchanged:
+the extension reports evidence only and downloads nothing. Every transfer, naming
+decision, policy check, and file organization stays in the Rust core. A URL typed
+into the Site Grabber dialog, or a request from an extension that cannot reach its
+content script, still runs the ordinary crawl.

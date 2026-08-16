@@ -152,8 +152,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use settings::{download_dir, legacy_state_dir, load_download_dir, set_download_dir, state_dir};
 use site_grabber::{
-    clear_grab_request, grab_request, grabbed, grabber_cancel, grabber_download, grabber_get,
-    grabber_start, load_grabbed,
+    adopt_page_files, clear_grab_request, forget_grab_session, grab_request, grab_sessions_value,
+    grabbed, grabber_cancel, grabber_download, grabber_get, grabber_start, load_grab_sessions,
+    load_grabbed, session_targets,
 };
 use site_jobs::{site_cancelled, site_jobs, site_processes, update_site_job};
 use snapshot::{SnapshotInputs, build_snapshot, collapse_retry_predecessors};
@@ -2244,8 +2245,20 @@ fn handle_bridge_rules(value: &Value) -> BridgeReply {
 fn handle_bridge_grab(value: &Value) -> BridgeReply {
     let url = bridge_request_url(value);
     if !url.is_empty() {
+        let reported: Vec<String> = value
+            .get("urls")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let grab_id = adopt_page_files(&url, reported);
         if let Ok(mut request) = grab_request().lock() {
-            *request = Some(url);
+            *request = Some(json!({ "url": url, "grabId": grab_id }));
         }
         focus_main();
     }
@@ -2545,6 +2558,7 @@ fn grab_hls(url: String, name: String) -> Result<(), String> {
 #[tauri::command]
 async fn remove(gid: String) -> Result<(), String> {
     remove_from_history(&gid);
+    release_explicit_destination(&gid);
     if gid.starts_with("site-") {
         if site_processes()
             .lock()
@@ -2682,6 +2696,7 @@ async fn retry_download(gid: String, cookies: Option<String>) -> Result<String, 
                 .and_then(|candidate| candidate.get("gid"))
                 .and_then(|value| value.as_str())
         {
+            transfer_job_metadata(&gid, existing_gid);
             c.remove(&gid).await.map_err(|e| e.to_string())?;
             return Ok(existing_gid.to_string());
         }
@@ -2912,7 +2927,7 @@ async fn snapshot() -> Result<Snapshot, String> {
     let grabbed = grabbed().lock().map(|g| g.clone()).unwrap_or(json!({}));
     let grab_request = grab_request()
         .lock()
-        .map(|g| g.clone().map(Value::String).unwrap_or(Value::Null))
+        .map(|g| g.clone().unwrap_or(Value::Null))
         .unwrap_or(Value::Null);
     Ok(build_snapshot(SnapshotInputs {
         active,
@@ -2930,6 +2945,27 @@ async fn snapshot() -> Result<Snapshot, String> {
         redownload_targets,
         retries: retry_map,
     }))
+}
+
+/// Site Grabs is the only view that groups by crawl session, so it reads on its
+/// own cadence instead of riding the one-second snapshot.
+#[tauri::command]
+async fn grab_sessions() -> Result<Value, String> {
+    let c = client()?;
+    let mut tasks = Vec::new();
+    for group in [
+        c.tell_active().await,
+        c.tell_waiting().await,
+        c.tell_stopped().await,
+    ] {
+        if let Ok(Value::Array(items)) = group {
+            tasks.extend(items);
+        }
+    }
+    if let Ok(records) = history().lock() {
+        tasks.extend(records.iter().cloned());
+    }
+    Ok(grab_sessions_value(&tasks))
 }
 
 #[tauri::command]
@@ -3348,11 +3384,104 @@ fn reveal_path(path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn grab_session_pause(id: String) -> Result<(), String> {
+    let mut last_error = None;
+    for gid in session_targets(&id).gids {
+        if let Err(error) = pause(gid).await {
+            last_error = Some(error);
+        }
+    }
+    last_error.map_or(Ok(()), Err)
+}
+
+#[tauri::command]
+async fn grab_session_resume(id: String) -> Result<(), String> {
+    let mut last_error = None;
+    for gid in session_targets(&id).gids {
+        if let Err(error) = resume(gid).await {
+            last_error = Some(error);
+        }
+    }
+    last_error.map_or(Ok(()), Err)
+}
+
+#[tauri::command]
+async fn grab_session_remove(id: String) -> Result<(), String> {
+    let mut last_error = None;
+    for gid in session_targets(&id).gids {
+        if let Err(error) = remove(gid).await {
+            last_error = Some(error);
+        }
+    }
+    forget_grab_session(&id);
+    last_error.map_or(Ok(()), Err)
+}
+
+#[tauri::command]
+async fn grab_session_delete(id: String) -> Result<(), String> {
+    let mut last_error = None;
+    let targets = session_targets(&id);
+    for gid in targets.gids {
+        if let Err(error) = delete_file(gid).await {
+            last_error = Some(error);
+        }
+    }
+    for path in targets.paths {
+        let file = std::path::Path::new(&path);
+        if file.is_file() {
+            let _ = std::fs::remove_file(file);
+            let _ = std::fs::remove_file(format!("{path}.aria2"));
+        }
+    }
+    if let Some(folder) = targets.folder {
+        let folder = std::path::PathBuf::from(folder);
+        if folder.is_dir() {
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+    forget_grab_session(&id);
+    last_error.map_or(Ok(()), Err)
+}
+
+#[tauri::command]
+async fn grab_session_retry(id: String, cookies: Option<String>) -> Result<u64, String> {
+    let targets = session_targets(&id);
+    if targets.gids.is_empty() {
+        return Err("no files to retry".into());
+    }
+    let stopped = client()?.tell_stopped().await.map_err(|e| e.to_string())?;
+    let failed: HashSet<String> = stopped
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|task| task.get("status").and_then(Value::as_str) == Some("error"))
+        .filter_map(|task| {
+            task.get("gid")
+                .and_then(Value::as_str)
+                .map(|gid| gid.to_string())
+        })
+        .collect();
+    let mut retried = 0u64;
+    let mut last_error = None;
+    for gid in targets.gids.into_iter().filter(|gid| failed.contains(gid)) {
+        match retry_download(gid, cookies.clone()).await {
+            Ok(_) => retried += 1,
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if retried == 0 {
+        return Err(last_error.unwrap_or_else(|| "no failed files to retry".into()));
+    }
+    Ok(retried)
+}
+
 /// Remove a download from the list AND delete its file(s) from disk.
 #[tauri::command]
 async fn delete_file(gid: String) -> Result<(), String> {
     // Capture the full record (all files + torrent info) before removing it.
     let mut rec = take_history_value(&gid);
+    release_explicit_destination(&gid);
     if gid.starts_with("site-") {
         let _ = signal_site_process(&gid, "KILL");
         if let Ok(mut transfers) = auth_transfers().lock() {
@@ -3388,6 +3517,12 @@ fn set_organize(enable: bool) {
 
 fn organize_enabled() -> bool {
     ORGANIZE.load(Ordering::Relaxed)
+}
+
+fn release_explicit_destination(gid: &str) {
+    if let Ok(mut explicit_destinations) = no_organize().lock() {
+        explicit_destinations.remove(gid);
+    }
 }
 
 fn notify(title: &str, body: &str) {
@@ -3676,6 +3811,7 @@ pub fn run() {
             load_queues();
             load_qmember();
             load_grabbed();
+            load_grab_sessions();
             load_trackers();
             load_history_limit();
             load_on_complete();
@@ -3819,7 +3955,13 @@ pub fn run() {
             grabber_start,
             grabber_get,
             grabber_cancel,
+            grab_session_pause,
+            grab_session_resume,
+            grab_session_remove,
+            grab_session_delete,
+            grab_session_retry,
             grabber_download,
+            grab_sessions,
             set_confirm_downloads,
             confirm_pending,
             cancel_pending,

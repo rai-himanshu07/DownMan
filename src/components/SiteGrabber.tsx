@@ -30,8 +30,8 @@ function groupBy(arr: GrabFile[], key: (f: GrabFile) => string): [string, GrabFi
   return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 }
 
-export default function SiteGrabber({ onClose, initialUrl }: { onClose: () => void; initialUrl?: string }) {
-  const [phase, setPhase] = useState<"setup" | "results">("setup");
+export default function SiteGrabber({ onClose, initialUrl, initialGrabId }: { onClose: () => void; initialUrl?: string; initialGrabId?: string }) {
+  const [phase, setPhase] = useState<"setup" | "results">(initialGrabId ? "results" : "setup");
   const [showResourceWarn, setShowResourceWarn] = useState(false);
   const [pendingExplore, setPendingExplore] = useState(false);
 
@@ -51,7 +51,7 @@ export default function SiteGrabber({ onClose, initialUrl }: { onClose: () => vo
   const [startError, setStartError] = useState("");
   const [downloadError, setDownloadError] = useState("");
 
-  const [grabId, setGrabId] = useState("");
+  const [grabId, setGrabId] = useState(initialGrabId || "");
   const [state, setState] = useState<GrabState>({ status: "exploring", pages: 0, total: 0, files: [] });
   const [view, setView] = useState<"all" | "folder" | "link" | "thumbs">("all");
   const [checked, setChecked] = useState<Set<string>>(new Set());
@@ -87,6 +87,7 @@ export default function SiteGrabber({ onClose, initialUrl }: { onClose: () => vo
       exclude: splitExts(exclude),
       referer: referer.trim(),
       cookies: cookies.trim(),
+      userAgent: localStorage.getItem("dm-ua") || "",
     };
     api.grabberStart(project)
       .then((id) => { setGrabId(id); setPhase("results"); })
@@ -257,7 +258,7 @@ export default function SiteGrabber({ onClose, initialUrl }: { onClose: () => vo
           <div className="flex-1 min-w-0">
             <div className="font-semibold text-sm truncate">{url}</div>
             <div className="text-xs text-slate-500">
-              {statusLabel} · {state.pages} pages · {state.total} files{state.total >= 3000 ? "+ (capped)" : ""}{state.failedPages ? ` · ${state.failedPages} pages skipped` : ""}
+              {statusLabel} · {state.pages > 0 ? `${state.pages} pages · ` : "from the open page · "}{state.total} files{state.total >= 3000 ? "+ (capped)" : ""}{state.failedPages ? ` · ${state.failedPages} pages skipped` : ""}
             </div>
           </div>
           {state.status === "exploring" && (

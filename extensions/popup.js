@@ -52,10 +52,17 @@ function flash(msg, ok = true) {
     grabsite.onclick = async () => {
       grabsite.disabled = true;
       try {
-        const response = await bridgeFetch("/grab", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: t.url }) });
+        const urls = await new Promise((resolve) => {
+          try {
+            chrome.tabs.sendMessage(t.id, { dm: "scan-images" }, (res) => {
+              resolve(chrome.runtime.lastError || !Array.isArray(res) ? [] : res);
+            });
+          } catch (_) { resolve([]); }
+        });
+        const response = await bridgeFetch("/grab", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: t.url, urls }) });
         if (response.status === 401) throw new Error("Pairing required");
         if (!response.ok) throw new Error("DownMan rejected the request");
-        flash("Opening Site Grabber ✓");
+        flash(urls.length ? `Sending ${urls.length} files ✓` : "Opening Site Grabber ✓");
         setTimeout(() => window.close(), 600);
       } catch {
         flash("App offline — is DownMan running?", false);

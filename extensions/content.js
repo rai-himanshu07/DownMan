@@ -788,7 +788,22 @@ window.addEventListener(
   true
 );
 
-// Collect every sizeable image + direct image link on the page (the "grab all" feature).
+// Collect every sizeable image + direct file link on the page (the "grab all" feature).
+const PAGE_FILE_RE = /\.(jpe?g|png|gif|webp|bmp|svg|avif|tiff?|pdf|epub|zip|rar|7z|tar|gz|xz|mp4|mkv|webm|mov|avi|mp3|flac|wav|m4a|ogg|docx?|xlsx?|pptx?|csv|iso|deb|appimage|exe|msi)(\?|$)/i;
+
+function largestFromSrcset(srcset) {
+  let best = "";
+  let bestWidth = -1;
+  for (const entry of String(srcset || "").split(",")) {
+    const parts = entry.trim().split(/\s+/);
+    const url = parts[0];
+    if (!/^https?:/i.test(url)) continue;
+    const width = parseInt(parts[1] || "", 10) || 0;
+    if (width > bestWidth) { best = url; bestWidth = width; }
+  }
+  return best;
+}
+
 function scanImages() {
   const urls = new Set();
   document.querySelectorAll("img").forEach((img) => {
@@ -798,11 +813,11 @@ function scanImages() {
     if (w >= 200 && h >= 200 && /^https?:/i.test(src)) urls.add(src);
   });
   document.querySelectorAll("a[href]").forEach((a) => {
-    if (/\.(jpe?g|png|gif|webp|bmp|svg|avif|tiff?)(\?|$)/i.test(a.href)) urls.add(a.href);
+    if (PAGE_FILE_RE.test(a.href)) urls.add(a.href);
   });
   document.querySelectorAll("source[srcset]").forEach((s) => {
-    const first = (s.srcset || "").split(",")[0].trim().split(" ")[0];
-    if (/^https?:/i.test(first)) urls.add(first);
+    const best = largestFromSrcset(s.srcset);
+    if (best) urls.add(best);
   });
   return [...urls];
 }

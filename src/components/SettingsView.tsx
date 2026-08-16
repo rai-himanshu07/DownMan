@@ -8,6 +8,7 @@ import { I } from "./icons";
 import clsx from "clsx";
 import ImportModal from "./ImportModal";
 import ProfileSettings from "./ProfileSettings";
+import AboutView from "./AboutView";
 import { PAPER_BG, SIGNAL_ACCENT, SIGNAL_BG } from "../lib/theme";
 
 type CatRow = { name: string; extsText: string; folder: string };
@@ -39,6 +40,7 @@ const TABS: [string, string][] = [
   ["browser", "Browser"],
   ["bittorrent", "BitTorrent"],
   ["remote", "Remote"],
+  ["about", "About"],
 ];
 
 export default function SettingsView() {
@@ -892,6 +894,7 @@ export default function SettingsView() {
         </div>
       )}
       {showImport && <ImportModal onClose={() => setShowImport(false)} />}
+      {tab === "about" && <AboutView />}
     </div>
   );
 }

@@ -1,5 +1,6 @@
 use crate::{
     aria2::ARIA2,
+    download_files::no_organize,
     download_meta::{DlMeta, dl_meta, get_dl_meta, save_dl_meta},
     media_policy,
     media_routing::MediaDownloadOptions,
@@ -7,6 +8,7 @@ use crate::{
     queue_runtime::scheduler_paused,
     scheduler,
     settings::{download_dir, state_dir},
+    site_grabber::rebind_grab_child,
 };
 use once_cell::sync::OnceCell;
 use serde_json::{Value, json};
@@ -51,6 +53,13 @@ pub(crate) fn transfer_job_metadata(old_gid: &str, new_gid: &str) {
     if changed {
         save_dl_meta();
     }
+    // The replacement keeps the original destination, so it must not be auto-sorted either.
+    if let Ok(mut explicit_destinations) = no_organize().lock()
+        && explicit_destinations.remove(old_gid)
+    {
+        explicit_destinations.insert(new_gid.to_string());
+    }
+    rebind_grab_child(old_gid, new_gid);
 }
 
 pub(crate) fn direct_media_retry_options(gid: &str, task: &Value) -> Option<MediaDownloadOptions> {

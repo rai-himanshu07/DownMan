@@ -257,6 +257,12 @@ entry points, while implementation state and behavior live with focused owner mo
 - **Application services** — `site_jobs.rs`, `site_grabber.rs`, `clipboard.rs`, `remote.rs`,
     `settings.rs`, `system.rs`, `trackers.rs`, `updater.rs`, and `autostart.rs` own their respective
     worker state, OS integration, persisted settings, and bounded background services.
+    Site Grabber persists crawl sessions (start URL, host, child gids/paths) and recovers
+    older host trees from disk plus the grabbed-URL map so the Site Grabs view can show a
+    parent node. It also adopts file URLs the extension reads from a rendered page, which
+    skips the crawl for JavaScript-built links; the engine still performs every download. That grouping is served by its own command on the view's cadence rather
+    than the one-second snapshot, with the disk scan cached and invalidated when sessions
+    change. All downloads stays a flat ledger. See [ADR-0018](adr/0018-site-grab-sessions.md).
 
 Owner modules expose narrow crate-level APIs. Root-only effects are supplied through small callback
 runtime values rather than a shared all-purpose state object. See

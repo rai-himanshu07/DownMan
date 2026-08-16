@@ -14,7 +14,7 @@ use std::{
 
 const MAX_BRIDGE_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_BRIDGE_WORKERS: usize = 32;
-const BRIDGE_PROTOCOL_VERSION: u32 = 3;
+const BRIDGE_PROTOCOL_VERSION: u32 = 4;
 const BRIDGE_PAIRING_WINDOW_MS: u64 = 60_000;
 
 static BRIDGE_WORKERS: AtomicUsize = AtomicUsize::new(0);

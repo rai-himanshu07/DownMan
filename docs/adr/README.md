@@ -32,6 +32,7 @@ See [`0000-template.md`](0000-template.md). Status is one of:
 | 0015 | [Backend-owned bounded media automation and scheduling](0015-backend-bounded-automation.md) | Accepted |
 | 0016 | [Ephemeral authenticated browser takeover](0016-ephemeral-authenticated-browser-takeover.md) | Accepted |
 | 0017 | [Ownership-first Rust service decomposition](0017-ownership-first-rust-services.md) | Accepted |
+| 0018 | [Site Grab crawl sessions as parent nodes](0018-site-grab-sessions.md) | Accepted |
 
 ## Conventions referenced by ADRs
 

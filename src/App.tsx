@@ -6,13 +6,13 @@ import DownloadTable from "./components/DownloadTable";
 import AddModal from "./components/AddModal";
 import SettingsView from "./components/SettingsView";
 import StatsView from "./components/StatsView";
-import AboutView from "./components/AboutView";
 import FollowsView from "./components/FollowsView";
 import LibrarySettings from "./components/LibrarySettings";
 import FirstRunPanel from "./components/FirstRunPanel";
 import SignalBackground from "./components/SignalBackground";
 import ConfirmDownload from "./components/ConfirmDownload";
 import SiteGrabber from "./components/SiteGrabber";
+import SiteGrabsView from "./components/SiteGrabsView";
 import Toaster from "./components/Toaster";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { useStore, metaOf, markOrganized, categoryNameOf, queueOf, taskUrl } from "./store";
@@ -61,6 +61,7 @@ export default function App() {
   const { tasks, pending, view, query, poll, pauseTask, resumeTask, retryTask, connected, categories, categoryFilter, loadCategories, listMode, queueFilter, queueMap, queues, statusFilter, typeFilter, setStatusFilter, setTypeFilter, liveBg, grabbed, grabRequest, selected, setSelected, clearSelected } = useStore();  const [adding, setAdding] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
   const [grabUrl, setGrabUrl] = useState("");
+  const [grabPageId, setGrabPageId] = useState("");
   const [dragging, setDragging] = useState(false);
   const [onboarded, setOnboarded] = useState(() => localStorage.getItem("dm-onboarded") === "1");
   const dragTimer = useRef<number | undefined>(undefined);
@@ -160,7 +161,12 @@ export default function App() {
 
   // Open the Site Grabber when the browser extension requests a page.
   useEffect(() => {
-    if (grabRequest) { setGrabUrl(grabRequest); setGrabbing(true); api.clearGrabRequest().catch(() => {}); }
+    if (grabRequest) {
+      setGrabUrl(grabRequest.url);
+      setGrabPageId(grabRequest.grabId || "");
+      setGrabbing(true);
+      api.clearGrabRequest().catch(() => {});
+    }
   }, [grabRequest]);
 
   // 1.0.1 stored global active hours in the webview. Migrate that value once;
@@ -385,7 +391,7 @@ export default function App() {
             </button>
           </div>
         )}
-        {!(["settings", "stats", "follows", "library", "about"] as const).includes(view as "settings" | "stats" | "follows" | "library" | "about") && tasks.length > 0 && (
+        {!(["settings", "stats", "follows", "library", "sitegrab"] as const).includes(view as "settings" | "stats" | "follows" | "library" | "sitegrab") && tasks.length > 0 && (
           <div className="flex items-center gap-2 px-6 py-2 border-b border-white/5 text-xs">
             <span className="text-slate-500">Filter</span>
             <FilterSelect value={statusFilter} onChange={setStatusFilter} options={[["all", "Any status"], ["active", "Downloading"], ["waiting", "Queued"], ["paused", "Paused"], ["complete", "Completed"], ["error", "Failed"]]} />
@@ -402,12 +408,12 @@ export default function App() {
             <SettingsView />
           ) : view === "stats" ? (
             <StatsView />
-          ) : view === "about" ? (
-            <AboutView />
           ) : view === "follows" ? (
             <FollowsView />
           ) : view === "library" ? (
             <LibrarySettings />
+          ) : view === "sitegrab" ? (
+            <SiteGrabsView onGrab={() => { setGrabUrl(""); setGrabbing(true); }} />
           ) : filtered.length ? (
             listMode === "table" ? (
               <DownloadTable rows={filtered} />
@@ -449,7 +455,7 @@ export default function App() {
 
       {adding && <AddModal onClose={() => setAdding(false)} />}
 
-      {grabbing && <SiteGrabber initialUrl={grabUrl} onClose={() => { setGrabbing(false); setGrabUrl(""); }} />}
+      {grabbing && <SiteGrabber initialUrl={grabUrl} initialGrabId={grabPageId} onClose={() => { setGrabbing(false); setGrabUrl(""); setGrabPageId(""); }} />}
 
       {!onboarded && <FirstRunPanel onDismiss={() => { localStorage.setItem("dm-onboarded", "1"); setOnboarded(true); }} />}
 

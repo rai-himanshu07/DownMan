@@ -100,17 +100,19 @@ The app writes downloads to `~/Downloads/DownMan/` and keeps app-owned state und
 npm run app:build -- --bundles deb appimage   # → src-tauri/target/release/bundle/{deb,appimage}/
 
 # .deb — pulls in aria2 + ffmpeg automatically:
-sudo apt install ./src-tauri/target/release/bundle/deb/downman_1.3.0_amd64.deb
+sudo apt install ./src-tauri/target/release/bundle/deb/downman_1.4.0_amd64.deb
 
-# AppImage — portable, but install its two runtime tools yourself first:
-sudo apt install aria2 ffmpeg
-chmod +x ./src-tauri/target/release/bundle/appimage/downman_1.3.0_amd64.AppImage
-./src-tauri/target/release/bundle/appimage/downman_1.3.0_amd64.AppImage
+# AppImage — portable, but install its runtime tools yourself first:
+sudo apt install aria2 ffmpeg libfuse2t64   # libfuse2 on releases older than Ubuntu 24.04
+chmod +x ./src-tauri/target/release/bundle/appimage/downman_1.4.0_amd64.AppImage
+./src-tauri/target/release/bundle/appimage/downman_1.4.0_amd64.AppImage
 ```
 
 > **AppImage note:** the AppImage bundles the app + the WebKit/GTK runtime, but **not** `aria2`/`ffmpeg`
 > — DownMan launches those from `PATH`, so install both once via your package manager. The `.deb`
-> handles this for you through its declared dependencies.
+> handles this for you through its declared dependencies. Ubuntu 24.04+ ships only FUSE 3, so the
+> AppImage runtime also needs `libfuse2t64`; without it the AppImage exits with
+> `dlopen(): error loading libfuse.so.2`.
 
 > Release checksums: `npm run release` builds the bundles then writes `SHA256SUMS`
 > (or `npm run checksums` against an existing build); verify with `sha256sum -c SHA256SUMS`.

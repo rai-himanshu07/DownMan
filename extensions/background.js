@@ -1345,9 +1345,19 @@ chrome.runtime.onInstalled.addListener(() => {
     chrome.contextMenus.create({ id: "dm-link", title: "Download with DownMan", contexts: ["link", "image", "video", "audio"] });
   });
 });
-async function grabPage(url) {
+async function grabPage(url, urls = []) {
   const base = await endpoint();
-  await fetchWithTimeout(`${base}/grab`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url }) });
+  await fetchWithTimeout(`${base}/grab`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, urls }) });
+}
+
+// The rendered page is the only place JavaScript-built file URLs exist; the app still downloads them.
+function scanPageFiles(tabId, frameId, cb) {
+  if (tabId == null) { cb([]); return; }
+  try {
+    chrome.tabs.sendMessage(tabId, { dm: "scan-images" }, { frameId: frameId || 0 }, (res) => {
+      cb(chrome.runtime.lastError || !Array.isArray(res) ? [] : res);
+    });
+  } catch (_) { cb([]); }
 }
 
 // Ask the content script in the clicked frame for the exact media intent.
@@ -1363,7 +1373,10 @@ function resolveCtxIntent(tab, info, cb) {
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === "dm-grab") {
-    grabPage(info.pageUrl || info.srcUrl).catch(() => {});
+    const pageUrl = info.pageUrl || info.srcUrl;
+    scanPageFiles(tab?.id, info.frameId, (urls) => {
+      grabPage(pageUrl, urls).catch(() => {});
+    });
     return;
   }
   // dm-link: links/images download directly; media elements use the same

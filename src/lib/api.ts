@@ -1,4 +1,14 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+
+/** Outside the desktop shell (e.g. a plain browser preview) there is no engine to call. */
+function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  return tauriInvoke<T>(cmd, args).catch((error: unknown) => {
+    if (error instanceof TypeError) {
+      throw new Error("DownMan's engine isn't reachable from this window.");
+    }
+    throw error;
+  });
+}
 
 export interface Aria2Task {
   gid: string;
@@ -48,7 +58,7 @@ export interface Snapshot {
   queues: Queue[];
   queueMap: Record<string, string>;
   grabbed: Record<string, boolean>;
-  grabRequest: string | null;
+  grabRequest: GrabRequest | null;
   stat: {
     downloadSpeed: string;
     uploadSpeed: string;
@@ -121,6 +131,43 @@ export interface GrabState {
   pages: number;
   total: number;
   files: GrabFile[];
+}
+
+export interface GrabRequest {
+  url: string;
+  grabId: string | null;
+}
+
+export interface GrabSessionChild {
+  gid: string;
+  url: string;
+  path: string;
+  relPath: string;
+  name: string;
+  status: Aria2Task["status"] | string;
+  totalLength: string;
+  completedLength: string;
+  downloadSpeed: string;
+  errorMessage?: string | null;
+  missing?: boolean;
+}
+
+export interface GrabSession {
+  id: string;
+  startUrl: string;
+  host: string;
+  layout: string;
+  folder: string;
+  createdAt: number;
+  recovered: boolean;
+  status: string;
+  totalLength: string;
+  completedLength: string;
+  downloadSpeed: string;
+  fileCount: number;
+  failedCount: number;
+  missingCount: number;
+  children: GrabSessionChild[];
 }
 
 export interface Fmt {
@@ -539,6 +586,12 @@ export const api = {
   subscriptionDelete: (id: string) => invoke("subscription_delete", { id }),
   subscriptionRunNow: (id: string) => invoke<{ reviewed: number; autoQueued: number; archived: number }>("subscription_run_now", { id }),
   subscriptionExportM3u: (id: string, path: string) => invoke<number>("subscription_export_m3u", { id, path }),
+  grabSessions: () => invoke<GrabSession[]>("grab_sessions"),
+  grabSessionPause: (id: string) => invoke("grab_session_pause", { id }),
+  grabSessionResume: (id: string) => invoke("grab_session_resume", { id }),
+  grabSessionRemove: (id: string) => invoke("grab_session_remove", { id }),
+  grabSessionDelete: (id: string) => invoke("grab_session_delete", { id }),
+  grabSessionRetry: (id: string, cookies?: string) => invoke<number>("grab_session_retry", { id, cookies }),
   reviewInboxPage: (offset = 0, limit = 100, status = "new") => invoke<ReviewPage>("review_inbox_page", { offset, limit, status }),
   reviewInboxSelect: (ids: string[], selected: boolean) => invoke<number>("review_inbox_select", { ids, selected }),
   reviewInboxDismiss: (ids: string[]) => invoke<number>("review_inbox_dismiss", { ids }),
