@@ -122,13 +122,34 @@ chmod +x ./src-tauri/target/release/bundle/appimage/downman_1.4.0_amd64.AppImage
 
 ## Install the browser extension
 
-Run `npm run build:ext`, then:
+The connector ships with the app — you do not need to build it. Installing the `.deb` puts every
+browser package under `/usr/lib/downman/extensions/`.
 
-- **Chromium** (Chrome/Brave/Edge): extract `extensions/DownMan.zip`, open `chrome://extensions`,
-  enable *Developer mode*, choose *Load unpacked*, and select the extracted folder.
-- **Firefox (temporary/development)**: open `about:debugging#/runtime/this-firefox`, choose
-  *Load Temporary Add‑on*, and select `extensions/DownMan.xpi`. Permanent Firefox installation
-  requires an AMO-signed XPI.
+**Firefox** — install the AMO-signed add-on, which stays installed permanently:
+
+- Installed from the `.deb`: open `/usr/lib/downman/extensions/DownMan-signed.xpi` in Firefox.
+- Otherwise: download `downman-1.4.0-firefox.xpi` from the
+  [latest release](https://github.com/rai-himanshu07/DownMan/releases/latest) and open it in Firefox.
+
+Confirm the installation prompt. Do **not** use `DownMan.xpi` — it is unsigned and Firefox will
+refuse it outside developer mode.
+
+**Chromium** (Chrome/Brave/Edge) — there is no Web Store listing, so open `chrome://extensions` and
+enable *Developer mode* first:
+
+- Installed from the `.deb`: choose *Load unpacked* and select `/usr/lib/downman/extensions/`.
+- Otherwise: download `downman-1.4.0-chrome.zip` from the
+  [latest release](https://github.com/rai-himanshu07/DownMan/releases/latest) and either drag the
+  ZIP onto the `chrome://extensions` page, or extract it and *Load unpacked* the extracted folder.
+
+### Build the extension yourself
+
+For development, `npm run build:ext` writes `extensions/DownMan.zip` and `extensions/DownMan.xpi`:
+
+- **Chromium**: *Load unpacked* the `extensions/` folder directly.
+- **Firefox**: open `about:debugging#/runtime/this-firefox`, choose *Load Temporary Add‑on*, and
+  select `extensions/DownMan.xpi`. It is removed when Firefox closes; `npm run sign:ext` produces
+  the permanently installable signed XPI.
 
 The extension defaults to the app endpoint `http://127.0.0.1:6802` (configurable in its options page).
 After loading or updating it, open *DownMan → Settings → Browser*, click **Allow extension pairing**,
