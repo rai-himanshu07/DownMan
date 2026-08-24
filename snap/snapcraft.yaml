@@ -10,7 +10,8 @@ website: https://github.com/rai-himanshu07/DownMan
 issues: https://github.com/rai-himanshu07/DownMan/issues
 contact: https://github.com/rai-himanshu07/DownMan/issues
 license: MIT
-icon: src-tauri/icons/icon.png
+# Store listing icon must be <=256KB; the app-bundle icon (src-tauri/icons/icon.png) exceeds that.
+icon: branding/snap-icon.png
 base: core24
 grade: stable
 confinement: strict
