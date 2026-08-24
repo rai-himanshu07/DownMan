@@ -34,3 +34,14 @@ Run **aria2c as a child process** with its JSON‑RPC interface enabled, and dri
 - Negative: must manage the child lifecycle and the RPC port (orphans on dev hot‑reload → see the
   self‑heal `pkill` in `start_engine`). Secret‑token handling required on every call.
 - Security: RPC is loopback‑only and token‑authenticated.
+
+## Update (2026‑08)
+
+- **Duplicate detection by info hash.** Torrents/magnets are recognized as duplicates by their
+  20‑byte BitTorrent info hash, not their URL. `.torrent` files are parsed locally (`torrent_meta.rs`,
+  a minimal bencode reader) to get the hash without a round‑trip through aria2; magnet URIs carry
+  the hash directly in the `xt=urn:btih:` parameter.
+- **aria2 can't relocate already‑allocated files.** `changeOption`'s `dir` only updates aria2's own
+  bookkeeping — files aria2 already started writing stay in the old directory. Moving a torrent to a
+  new folder (the confirm dialog's destination picker) requires removing the download and re‑adding
+  it as a fresh magnet with `dir` set at creation time, not adjusting `dir` after the fact.

@@ -30,3 +30,9 @@ The owner wants to run from source during development and also install natively.
 - **AppImage is now an active target** alongside `.deb` (`bundle.targets = ["appimage", "deb"]`).
 - aria2c is **not** bundled — `externalBin` is empty and aria2 is launched from `PATH` (see the ADR‑0002 update).
 - The explicit `.deb` dependencies are `aria2, ffmpeg`; Tauri adds the WebKit/GTK/appindicator libraries automatically.
+
+## Update (2026‑08)
+
+- **Snap added as a third distributable**, alongside `.deb` and AppImage, for Snap Store
+  discoverability. See [ADR‑0019](0019-snap-packaging.md) for the confinement model, the required
+  interfaces, and the Store's manual‑review requirement for privileged interfaces.

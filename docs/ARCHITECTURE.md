@@ -235,8 +235,10 @@ startup/shutdown, command registration, and cross-service wiring. It retains thi
 entry points, while implementation state and behavior live with focused owner modules:
 
 - **Engine, routing, and task shaping** — `aria2.rs`, `routing.rs`, `snapshot.rs`, `task_utils.rs`,
-    `pending.rs`, `url_utils.rs`, and `file_naming.rs` own RPC, route selection, pure snapshot
-    overlays, task identities, pending state, URL/MIME helpers, and bounded output allocation.
+    `pending.rs`, `url_utils.rs`, `file_naming.rs`, and `torrent_meta.rs` own RPC, route selection,
+    pure snapshot overlays, task identities, pending state, URL/MIME helpers, bounded output
+    allocation, and local bencode parsing for torrent preview/info-hash (no aria2 round-trip needed;
+    magnet info hashes come straight from the URI).
 - **Browser integration** — `browser_bridge.rs`, `browser_takeover.rs`, `browser_rules.rs`, and
     `browser_import.rs` own the loopback transport, pairing/claim protocol, ephemeral authenticated
     replay, interception policy, and constrained local-file adoption.
@@ -251,12 +253,17 @@ entry points, while implementation state and behavior live with focused owner mo
     `archive.rs`, `subscriptions.rs`, and `state_db.rs` own reusable policy, paged workflows,
     completed-media identity, followed-source claims, Review Inbox state, and SQLite migration.
 - **Runtime policy** — `job_policy.rs`, `scheduler.rs`, `queue_runtime.rs`, `source_edit.rs`,
-    `network_policy.rs`, and `runtime_monitor.rs` own memory-only job credentials, schedule/network
-    precedence, queue enforcement, identity-safe source replacement, metered policy, telemetry,
-    shared engine statistics, and sleep inhibition.
+    `network_policy.rs`, `runtime_monitor.rs`, and `power.rs` own memory-only job credentials,
+    schedule/network precedence, queue enforcement, identity-safe source replacement, metered
+    policy, telemetry, shared engine statistics, and sleep inhibition. `power.rs` calls
+    `org.gnome.SessionManager`/`org.freedesktop.login1` directly over D-Bus rather than shelling out
+    to `systemd-inhibit`/`systemctl`, since those binaries aren't visible inside strict Snap
+    confinement's mount namespace (see [ADR-0019](adr/0019-snap-packaging.md)).
 - **Application services** — `site_jobs.rs`, `site_grabber.rs`, `clipboard.rs`, `remote.rs`,
-    `settings.rs`, `system.rs`, `trackers.rs`, `updater.rs`, and `autostart.rs` own their respective
-    worker state, OS integration, persisted settings, and bounded background services.
+    `settings.rs`, `system.rs`, `trackers.rs`, `updater.rs`, `autostart.rs`, and `mime_defaults.rs`
+    own their respective worker state, OS integration, persisted settings, bounded background
+    services, and default-handler registration for magnet/`.torrent`/`.metalink` (mimeapps.list +
+    the deep-link plugin, with a Snap-vs-deb desktop-id distinction).
     Site Grabber persists crawl sessions (start URL, host, child gids/paths) and recovers
     older host trees from disk plus the grabbed-URL map so the Site Grabs view can show a
     parent node. It also adopts file URLs the extension reads from a rendered page, which
