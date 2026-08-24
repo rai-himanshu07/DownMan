@@ -1,7 +1,7 @@
 {
   "name": "downman",
   "private": true,
-  "version": "1.4.0",
+  "version": "1.5.0",
   "type": "module",
   "description": "DownMan — a modern aria2-powered download manager for Linux",
   "license": "MIT",

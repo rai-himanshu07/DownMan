@@ -69,7 +69,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn bridge_token_file() -> std::path::PathBuf {
+pub(crate) fn bridge_token_file() -> std::path::PathBuf {
     state_dir().join(".downman-bridge-token")
 }
 
@@ -200,6 +200,7 @@ fn known_bridge_post(path: &str) -> bool {
             | "/takeover/status"
             | "/takeover/cancel"
             | "/takeover/event"
+            | "/launch-args"
     )
 }
 

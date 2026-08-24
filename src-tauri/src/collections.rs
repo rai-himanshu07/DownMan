@@ -462,6 +462,7 @@ pub fn extract_flat_page(
     let mut command = Command::new(&extractor.binary);
     command
         .env("PATH", &extractor.path)
+        .envs(crate::settings::snap_home_env_overrides())
         .arg("--flat-playlist")
         .arg("--dump-single-json")
         .arg("--no-warnings")

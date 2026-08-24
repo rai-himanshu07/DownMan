@@ -14,6 +14,12 @@ pub(crate) fn set_metered_pause(enable: bool) {
 }
 
 pub(crate) fn metered_now() -> Option<bool> {
+    // busctl can't complete its D-Bus handshake under strict snap confinement (denied
+    // at the socket-bind step even with network-manager-observe connected) — skip the
+    // spawn there instead of failing, and spamming the AppArmor log, every 15s.
+    if std::env::var_os("SNAP").is_some() {
+        return None;
+    }
     let output = Command::new("busctl")
         .args([
             "get-property",

@@ -5,6 +5,48 @@ All notable changes to DownMan are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] — 2026-08-24
+
+### Added
+
+- Confirm dialog for torrents and magnets, matching what other downloads already get: a
+  file list with per-file selection and a destination-folder picker, shown for `.torrent`
+  files immediately and for magnet links once their metadata resolves.
+- Duplicate detection for torrents and magnets by info hash, from every entry point —
+  opening a magnet link or `.torrent` file, the browser extension, a link copied to the
+  clipboard, bulk URL import, and manually pasted links. Re-adding something already
+  downloading or already downloaded is now caught and reported instead of silently
+  restarting it from scratch.
+- One-click "Set DownMan as default" for magnet links and `.torrent`/`.metalink` files, in
+  Settings > Automation and as a new first-run setup step. Once set, clicking a magnet link
+  or opening one of these files anywhere on the system opens it directly in DownMan.
+
+### Changed
+
+- Opening a new torrent/magnet, site grab, or other download now switches to the relevant
+  view (Torrents / Site Grab / All) instead of staying on whatever view was previously open.
+
+### Fixed
+
+- Center the window on the correct primary monitor at launch on multi-monitor Linux setups,
+  instead of an arbitrary or wrong-screen position.
+- Stop the taskbar/dock icon from getting stuck in a persistent "attention requested" wobble.
+- Make single-instance detection (refusing to start a second copy of DownMan) work reliably
+  under Snap confinement, where the previous D-Bus-based check silently never fired.
+- Make sleep prevention and shutdown/suspend-when-done take effect reliably under Snap
+  confinement, including a timing bug where a very fast download could complete before
+  shutdown had a chance to trigger.
+- Persist and correctly re-apply Settings (ask before download, clipboard monitoring, pause
+  on metered networks, keep system awake, auto-extract archives, auto-organize into folders,
+  shutdown when done) and performance/network settings (connections, concurrency, speed
+  limits, proxy, headers) across app restarts.
+- Retry now works for magnet-only torrents, not just ones with a direct web-seed URL.
+- Keep a torrent visible and recoverable instead of silently disappearing from the list
+  after certain destination-file conflicts.
+- Make "Open folder" fall back to a working alternative when the primary method fails.
+- Make run-at-startup and browser-cookie-based imports more reliable under Snap confinement.
+- Collapse the Discovery sidebar section by default on a fresh install.
+
 ## [1.4.0] — 2026-08-16
 
 ### Added

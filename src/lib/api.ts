@@ -68,6 +68,19 @@ export interface Snapshot {
   };
 }
 
+export interface TorrentPreviewFile {
+  path: string;
+  size: number;
+}
+
+export interface TorrentDuplicate {
+  kind: "active" | "history";
+  gid?: string;
+  name?: string;
+  status?: string;
+  completedAt?: number;
+}
+
 export interface PendingItem {
   id: string;
   url: string;
@@ -79,6 +92,11 @@ export interface PendingItem {
   kind?: string;
   quality?: string;
   forcePrompt?: boolean;
+  gid?: string;
+  infoHash?: string;
+  totalSize?: number;
+  files?: TorrentPreviewFile[];
+  duplicate?: TorrentDuplicate | null;
 }
 
 export interface Rules {
@@ -482,7 +500,7 @@ export const api = {
   setSelectedFiles: (gid: string, indices: string) =>
     invoke("set_selected_files", { gid, indices }),
   addTrackers: (gid: string, text: string) => invoke("add_trackers", { gid, text }),  addTorrent: (data: string, options: Record<string, string> = {}) =>
-    invoke<string>("add_torrent", { data, options }),
+    invoke<{ gid?: string; pendingId?: string }>("add_torrent", { data, options }),
   addMetalink: (data: string, options: Record<string, string> = {}) =>
     invoke<string[]>("add_metalink", { data, options }),
 
@@ -492,12 +510,16 @@ export const api = {
   setAvScan: (enable: boolean) => invoke("set_av_scan", { enable }),
   setAutostart: (enable: boolean) => invoke("set_autostart", { enable }),
   autostartEnabled: () => invoke<boolean>("autostart_enabled"),
+  setDefaultHandlers: () => invoke("set_default_handlers"),
+  defaultHandlersActive: () => invoke<boolean>("default_handlers_active"),
   updateTrackers: () => invoke<number>("update_trackers"),
 
   // Confirmation dialog
   setConfirmDownloads: (enable: boolean) => invoke("set_confirm_downloads", { enable }),
   confirmPending: (id: string, filename: string, dir: string, paused: boolean) =>
     invoke<string>("confirm_pending", { id, filename, dir, paused }),
+  confirmPendingTorrent: (id: string, selectedFiles: string, dir: string, paused: boolean) =>
+    invoke<string>("confirm_pending_torrent", { id, selectedFiles, dir, paused }),
   cancelPending: (id: string) => invoke("cancel_pending", { id }),
   pickFolder: () => invoke<string | null>("pick_folder"),
 

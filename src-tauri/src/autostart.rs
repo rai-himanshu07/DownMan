@@ -1,3 +1,4 @@
+use crate::settings::real_home_dir;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn desktop_exec_arg(path: &Path) -> String {
@@ -13,12 +14,25 @@ pub(crate) fn desktop_exec_arg(path: &Path) -> String {
 }
 
 pub(crate) fn autostart_file() -> Result<PathBuf, String> {
-    dirs::config_dir()
+    let config_dir = if std::env::var_os("SNAP").is_some() {
+        real_home_dir().map(|home| home.join(".config"))
+    } else {
+        dirs::config_dir()
+    };
+    config_dir
         .map(|directory| directory.join("autostart").join("downman.desktop"))
         .ok_or_else(|| "no config dir".to_string())
 }
 
 fn autostart_executable() -> Result<PathBuf, String> {
+    // Snap revisions come and go (auto-update); current_exe() would resolve to a
+    // revision-specific path that goes stale, so use snapd's stable wrapper instead.
+    if std::env::var_os("SNAP").is_some() {
+        let snap_name = std::env::var("SNAP_INSTANCE_NAME")
+            .or_else(|_| std::env::var("SNAP_NAME"))
+            .unwrap_or_else(|_| "downman".into());
+        return Ok(PathBuf::from(format!("/snap/bin/{snap_name}")));
+    }
     std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
         .filter(|path| path.is_file())

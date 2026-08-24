@@ -1,4 +1,4 @@
-use crate::settings::state_dir;
+use crate::settings::{real_home_dir, state_dir};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -76,7 +76,11 @@ pub(crate) fn augmented_path() -> String {
     if let Ok(path) = std::env::var("PATH") {
         parts.push(path);
     }
-    let home = dirs::home_dir().unwrap_or_default();
+    let home = if std::env::var_os("SNAP").is_some() {
+        real_home_dir().unwrap_or_default()
+    } else {
+        dirs::home_dir().unwrap_or_default()
+    };
     for extra in [
         home.join(".local/bin"),
         home.join(".deno/bin"),

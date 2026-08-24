@@ -1,13 +1,13 @@
 use crate::{
     aria2::{ARIA2, Aria2},
+    power::InhibitLock,
     site_jobs::site_jobs,
     system::find_binary,
 };
 use once_cell::sync::OnceCell;
 use serde_json::Value;
 use std::{
-    os::unix::process::CommandExt,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -16,10 +16,10 @@ use std::{
 };
 
 static POWER_BLOCK: AtomicBool = AtomicBool::new(true);
-static INHIBITOR: OnceCell<Mutex<Option<Child>>> = OnceCell::new();
+static INHIBITOR: OnceCell<Mutex<Option<InhibitLock>>> = OnceCell::new();
 static GLOBAL_STAT: OnceCell<Mutex<Option<(Instant, Value)>>> = OnceCell::new();
 
-fn inhibitor() -> &'static Mutex<Option<Child>> {
+fn inhibitor() -> &'static Mutex<Option<InhibitLock>> {
     INHIBITOR.get_or_init(|| Mutex::new(None))
 }
 
@@ -57,7 +57,6 @@ pub(crate) fn start_telemetry(_set_tooltip: fn(&str)) {
         let mut last_tip = String::new();
         let mut last_dock = (false, -1i64);
         let has_gdbus = find_binary("gdbus").is_some();
-        let has_inhibit = find_binary("systemd-inhibit").is_some();
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let Some(client) = ARIA2.get() else {
@@ -150,25 +149,12 @@ pub(crate) fn start_telemetry(_set_tooltip: fn(&str)) {
             let mut guard = inhibitor()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if has_inhibit && POWER_BLOCK.load(Ordering::Relaxed) && busy > 0 {
+            if POWER_BLOCK.load(Ordering::Relaxed) && busy > 0 {
                 if guard.is_none() {
-                    let mut command = Command::new("systemd-inhibit");
-                    command
-                        .args([
-                            "--what=sleep:idle",
-                            "--who=DownMan",
-                            "--why=Downloads in progress",
-                            "--mode=block",
-                            "sleep",
-                            "infinity",
-                        ])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    command.process_group(0);
-                    *guard = command.spawn().ok();
+                    *guard = crate::power::inhibit_sleep("Downloads in progress");
                 }
-            } else if let Some(child) = guard.take() {
-                stop_process_group(child);
+            } else if let Some(lock) = guard.take() {
+                lock.release();
             }
         }
     });
@@ -210,25 +196,8 @@ pub(crate) fn restore_paused() {
 
 pub(crate) fn release_inhibitor() {
     if let Ok(mut guard) = inhibitor().lock()
-        && let Some(child) = guard.take()
+        && let Some(lock) = guard.take()
     {
-        stop_process_group(child);
+        lock.release();
     }
-}
-
-fn stop_process_group(mut child: Child) {
-    let pid = child.id();
-    let _ = Command::new("kill")
-        .args(["-TERM", "--", &format!("-{pid}")])
-        .status();
-    for _ in 0..20 {
-        if child.try_wait().ok().flatten().is_some() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .status();
-    let _ = child.wait();
 }

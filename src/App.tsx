@@ -11,6 +11,7 @@ import LibrarySettings from "./components/LibrarySettings";
 import FirstRunPanel from "./components/FirstRunPanel";
 import SignalBackground from "./components/SignalBackground";
 import ConfirmDownload from "./components/ConfirmDownload";
+import TorrentConfirmSheet from "./components/TorrentConfirmSheet";
 import SiteGrabber from "./components/SiteGrabber";
 import SiteGrabsView from "./components/SiteGrabsView";
 import Toaster from "./components/Toaster";
@@ -18,6 +19,7 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import { useStore, metaOf, markOrganized, categoryNameOf, queueOf, taskUrl } from "./store";
 import { api } from "./lib/api";
 import { toast as pushToast } from "./lib/toast";
+import { parseTorrentDuplicate } from "./components/downloadShared";
 import { SIGNAL_ACCENT } from "./lib/theme";
 import { I } from "./components/icons";
 
@@ -58,7 +60,7 @@ function FilterSelect({ value, onChange, options }: { value: string; onChange: (
 }
 
 export default function App() {
-  const { tasks, pending, view, query, poll, pauseTask, resumeTask, retryTask, connected, categories, categoryFilter, loadCategories, listMode, queueFilter, queueMap, queues, statusFilter, typeFilter, setStatusFilter, setTypeFilter, liveBg, grabbed, grabRequest, selected, setSelected, clearSelected } = useStore();  const [adding, setAdding] = useState(false);
+  const { tasks, pending, view, setView, query, poll, pauseTask, resumeTask, retryTask, connected, categories, categoryFilter, loadCategories, listMode, queueFilter, queueMap, queues, statusFilter, typeFilter, setStatusFilter, setTypeFilter, liveBg, grabbed, grabRequest, selected, setSelected, clearSelected } = useStore();  const [adding, setAdding] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
   const [grabUrl, setGrabUrl] = useState("");
   const [grabPageId, setGrabPageId] = useState("");
@@ -165,8 +167,10 @@ export default function App() {
       setGrabUrl(grabRequest.url);
       setGrabPageId(grabRequest.grabId || "");
       setGrabbing(true);
+      setView("sitegrab");
       api.clearGrabRequest().catch(() => {});
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [grabRequest]);
 
   // 1.0.1 stored global active hours in the webview. Migrate that value once;
@@ -207,7 +211,12 @@ export default function App() {
   }, []);
 
   async function addUris(uris: string[]) {
-    for (const u of uris) await api.add([u]).catch(() => {});
+    for (const u of uris) {
+      await api.add([u]).catch((error: unknown) => {
+        const detail = parseTorrentDuplicate(String(error));
+        if (detail) pushToast.error("Already have this torrent", detail.kind === "active" ? "It's already downloading." : "You've already downloaded it before.");
+      });
+    }
     setToast(null);
     poll();
   }
@@ -242,11 +251,18 @@ export default function App() {
           const n = gids.length || 1;
           pushToast.success(`Added ${n} download${n > 1 ? "s" : ""} from ${f.name}`);
         } else {
-          await api.addTorrent(btoa(bin));
-          pushToast.success(`Added torrent: ${f.name}`);
+          const result = await api.addTorrent(btoa(bin));
+          if (result.pendingId) poll();
+          else pushToast.success(`Added torrent: ${f.name}`);
         }
-      } catch {
-        pushToast.error(`Couldn't add ${f.name}`, isMeta ? "The engine rejected the metalink." : "The engine rejected the torrent file.");
+      } catch (error: unknown) {
+        const msg = String(error);
+        if (msg.startsWith("torrent-duplicate:")) {
+          const detail = parseTorrentDuplicate(msg);
+          pushToast.error(`Already have this torrent`, detail?.kind === "active" ? "It's already downloading." : "You've already downloaded it before.");
+        } else {
+          pushToast.error(`Couldn't add ${f.name}`, isMeta ? "The engine rejected the metalink." : "The engine rejected the torrent file.");
+        }
       }
     }
     const text = dt.getData("text/uri-list") || dt.getData("text/plain") || "";
@@ -257,18 +273,20 @@ export default function App() {
 
   // ---- Per-category "always save here": auto-confirm without showing the dialog ----
   const head = pending[0];
+  const isTorrentPending = head?.kind === "torrent-file" || head?.kind === "torrent-magnet";
+  const isNotice = head?.kind === "notice";
   const catDef = (() => {
-    if (!head) return null;
+    if (!head || isTorrentPending || isNotice) return null;
     try {
       return JSON.parse(localStorage.getItem("dm-cat-defaults") || "{}")[head.category] || null;
     } catch {
       return null;
     }
   })();
-  const willAuto = !!(head && !head.forcePrompt && catDef && catDef.auto && catDef.dir);
+  const willAuto = !!(head && !isTorrentPending && !isNotice && !head.forcePrompt && catDef && catDef.auto && catDef.dir);
 
   useEffect(() => {
-    if (head && head.status === "ready" && willAuto && catDef) {
+    if (head && !isTorrentPending && !isNotice && head.status === "ready" && willAuto && catDef) {
       const submittedName = ["site", "stream", "media"].includes(head.kind || "") ? "" : head.filename;
       api.confirmPending(head.id, submittedName, catDef.dir, false)
         .then((gid) => markOrganized(gid))
@@ -277,6 +295,24 @@ export default function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [head?.id, head?.status, willAuto]);
+
+  // Backend-only paths (launch args, clipboard, browser bridge) have no invoke()
+  // promise to reject on failure, so they queue this instead of showing a dialog.
+  useEffect(() => {
+    if (isNotice && head) {
+      pushToast.error("Couldn't add download", head.filename);
+      api.cancelPending(head.id).catch(() => {}).finally(() => poll());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isNotice, head?.id]);
+
+  // Jump to the relevant view for a newly opened download, regardless of
+  // whatever view was open before — not just bringing the window forward.
+  useEffect(() => {
+    if (!head || isNotice) return;
+    setView(isTorrentPending ? "torrents" : "all");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [head?.id]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -459,7 +495,8 @@ export default function App() {
 
       {!onboarded && <FirstRunPanel onDismiss={() => { localStorage.setItem("dm-onboarded", "1"); setOnboarded(true); }} />}
 
-      {head && !willAuto && <ConfirmDownload key={head.id} item={head} onDone={poll} />}
+      {head && isTorrentPending && <TorrentConfirmSheet key={head.id} item={head} onDone={poll} />}
+      {head && !isTorrentPending && !isNotice && !willAuto && <ConfirmDownload key={head.id} item={head} onDone={poll} />}
 
       {dragging && (
         <div className="fixed inset-3 z-40 grid place-items-center bg-aurora-600/10 backdrop-blur-sm border-4 border-dashed border-aurora-400/50 rounded-2xl pointer-events-none">

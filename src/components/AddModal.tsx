@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, DownloadProfile, Fmt } from "../lib/api";
+import { api, DownloadProfile, Fmt, TorrentDuplicate } from "../lib/api";
 import { toast } from "../lib/toast";
 import { useStore, taskUrl } from "../store";
 import { I } from "./icons";
 import { useDialogFocus } from "../lib/useDialogFocus";
 import PreDownloadSheet from "./PreDownloadSheet";
 import CollectionInspector from "./CollectionInspector";
+import { parseTorrentDuplicate } from "./downloadShared";
 
 interface Link { url: string; host: string; type: string }
 
@@ -63,6 +64,7 @@ export default function AddModal({ onClose }: { onClose: () => void }) {
   const [checksum, setChecksum] = useState("");
   const [busy, setBusy] = useState(false);
   const [conflict, setConflict] = useState<{ url: string; path: string; size: number } | null>(null);
+  const [torrentDup, setTorrentDup] = useState<{ url: string; detail: TorrentDuplicate } | null>(null);
   const [vid, setVid] = useState(false);
   const [fmts, setFmts] = useState<{ title: string; formats: Fmt[] } | null>(null);
   const [fsel, setFsel] = useState("");
@@ -145,6 +147,7 @@ export default function AddModal({ onClose }: { onClose: () => void }) {
   async function doAdd(items: Link[], forceOverwrite = false) {
     setDupInfo(null);
     setConflict(null);
+    setTorrentDup(null);
     if (!items.length) return;
     setBusy(true);
     const opts = buildOpts();
@@ -176,6 +179,12 @@ export default function AddModal({ onClose }: { onClose: () => void }) {
           const size = parseInt(parts[parts.length - 1], 10) || 0;
           setBusy(false);
           setConflict({ url: l.url, path, size });
+          return;
+        }
+        const detail = parseTorrentDuplicate(msg);
+        if (detail) {
+          setBusy(false);
+          setTorrentDup({ url: l.url, detail });
           return;
         }
         failed += 1;
@@ -363,6 +372,25 @@ export default function AddModal({ onClose }: { onClose: () => void }) {
               </button>
               <button className="btn-ghost !py-1 !px-2.5 text-xs" onClick={() => doAdd(valid, true)}>Overwrite</button>
               <button className="btn-ghost !py-1 !px-2.5 text-xs" onClick={() => { setConflict(null); }}>Cancel</button>
+            </div>
+          </div>
+        )}
+
+        {torrentDup && (
+          <div className="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3">
+            <div className="text-sm font-medium text-amber-100 mb-1">Already have this torrent</div>
+            <div className="text-xs text-amber-200/80 mb-2">
+              {torrentDup.detail.kind === "active"
+                ? <>You're already downloading this{torrentDup.detail.name ? ` (${torrentDup.detail.name})` : ""}.</>
+                : <>You already downloaded this before{torrentDup.detail.name ? ` (${torrentDup.detail.name})` : ""}.</>}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button className="btn-primary !py-1 !px-2.5 text-xs"
+                onClick={() => { const items = valid.filter(l => l.url !== torrentDup.url); if (items.length) doAdd(items); else { setTorrentDup(null); onClose(); } }}>
+                Skip this one
+              </button>
+              <button className="btn-ghost !py-1 !px-2.5 text-xs" onClick={() => doAdd(valid, true)}>Add anyway</button>
+              <button className="btn-ghost !py-1 !px-2.5 text-xs" onClick={() => setTorrentDup(null)}>Cancel</button>
             </div>
           </div>
         )}

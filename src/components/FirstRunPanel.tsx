@@ -8,6 +8,22 @@ import { useDialogFocus } from "../lib/useDialogFocus";
 export default function FirstRunPanel({ onDismiss }: { onDismiss: () => void }) {
   const [step, setStep] = useState(0);
   const [dir, setDir] = useState("");
+  const [defaultHandlerDone, setDefaultHandlerDone] = useState(false);
+  const [defaultHandlerMsg, setDefaultHandlerMsg] = useState("");
+
+  useEffect(() => {
+    api.defaultHandlersActive().then(setDefaultHandlerDone).catch(() => {});
+  }, []);
+
+  async function setDefaultHandler() {
+    try {
+      await api.setDefaultHandlers();
+      setDefaultHandlerDone(true);
+      setDefaultHandlerMsg("Done");
+    } catch (error) {
+      setDefaultHandlerMsg(String(error));
+    }
+  }
 
   async function pickDir() {
     const d = await api.pickFolder().catch(() => null);
@@ -43,6 +59,19 @@ export default function FirstRunPanel({ onDismiss }: { onDismiss: () => void }) 
             <button className="btn-ghost text-sm" onClick={pickDir}>Change…</button>
           </div>
           <p className="text-xs text-slate-600">You can change this anytime in Settings → General.</p>
+        </div>
+      ),
+    },
+    {
+      title: "Default app for magnet & torrent files",
+      body: (
+        <div className="space-y-3">
+          <p className="text-sm text-slate-400">Let your browser and file manager open magnet links and .torrent/.metalink files directly in DownMan.</p>
+          <div className="flex items-center gap-2">
+            <button className="btn-ghost text-sm" onClick={setDefaultHandler}>{defaultHandlerDone ? "Already set" : "Set as default"}</button>
+            {defaultHandlerMsg && <span className="text-xs text-slate-600">{defaultHandlerMsg}</span>}
+          </div>
+          <p className="text-xs text-slate-600">You can change this anytime in Settings → Automation.</p>
         </div>
       ),
     },

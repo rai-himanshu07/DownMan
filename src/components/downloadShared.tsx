@@ -1,6 +1,6 @@
 import { type ReactElement, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Aria2Task, JobSchedule, NetworkOverride, SourceEditPreview, api } from "../lib/api";
+import { Aria2Task, JobSchedule, NetworkOverride, SourceEditPreview, TorrentDuplicate, api } from "../lib/api";
 import { fmtBytes } from "../lib/format";
 import { toast } from "../lib/toast";
 import { queueOf, taskUrl, useStore } from "../store";
@@ -10,6 +10,17 @@ export const catColor: Record<string, string> = {
   video: "text-magenta-400", audio: "text-aurora-300", image: "text-lime-400",
   doc: "text-amber-300", archive: "text-orange-400", torrent: "text-violet-300", other: "text-slate-400",
 };
+
+/** Parses the "torrent-duplicate:<json>" error `add_download`/`add_torrent` return
+ * when the same infohash is already active or was already downloaded before. */
+export function parseTorrentDuplicate(message: string): TorrentDuplicate | null {
+  if (!message.startsWith("torrent-duplicate:")) return null;
+  try {
+    return JSON.parse(message.slice("torrent-duplicate:".length));
+  } catch {
+    return null;
+  }
+}
 
 /** Inline verification status badge — shown next to "Done" in table/card. */
 export function VerifyBadge({ status }: { status?: string }) {
@@ -209,7 +220,7 @@ export function RowMenu({ t, name, category, total, detailsOpen, onToggleDetails
             {srcUrl && <MenuItem onClick={() => act(() => navigator.clipboard.writeText(srcUrl))}>Copy link</MenuItem>}
             {canEditSource && <MenuItem onClick={openSourceEditor}>Edit source…</MenuItem>}
             {srcUrl && completed && <MenuItem onClick={() => act(() => api.redownload(srcUrl, path))}>Redownload</MenuItem>}
-            {srcUrl && t.status === "error" && <MenuItem onClick={() => act(() => retryTask(t.gid))}>Retry</MenuItem>}
+            {(srcUrl || t.bittorrent) && t.status === "error" && <MenuItem onClick={() => act(() => retryTask(t.gid))}>Retry</MenuItem>}
             {completed && hasPath && <MenuItem onClick={() => { setRenameVal(name); setRenaming(true); setMenuOpen(false); }}>Rename…</MenuItem>}
             {completed && hasPath && <MenuItem onClick={doMove}>Move to…</MenuItem>}
             {completed && hasPath && <MenuItem onClick={() => { setVerifyVal(""); setVerifyMsg(""); setVerifying(true); setMenuOpen(false); }}>Verify checksum…</MenuItem>}

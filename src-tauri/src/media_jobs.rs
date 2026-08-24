@@ -21,7 +21,7 @@ use crate::{
     profiles::DownloadProfile,
     routing::{Route, Routing, is_direct_file_url, should_shortcut_site_to_direct, url_is_media},
     scheduler,
-    settings::download_dir,
+    settings::{download_dir, snap_home_env_overrides},
     site_jobs::{site_cancelled, site_jobs, site_processes, update_site_job},
     url_utils::filename_with_ext,
 };
@@ -93,6 +93,7 @@ pub(crate) fn build_site_download_command(spec: SiteCommandSpec<'_>) -> Command 
     command
         .env("PYTHONUNBUFFERED", "1")
         .env("PATH", spec.augmented_path)
+        .envs(snap_home_env_overrides())
         .arg("--newline")
         .arg("--progress")
         .arg("--no-playlist")
@@ -642,7 +643,14 @@ fn finalize_site_download(
                 .take(200)
                 .collect();
             let lowercase = message.to_lowercase();
-            if lowercase.contains("sign in to confirm")
+            if lowercase.starts_with("unsupported url") || lowercase.contains("unsupported url:") {
+                // Usually means the page itself has no single playable item (e.g. a feed
+                // with several videos) rather than a real extractor/network failure.
+                message = "Couldn't find a specific video or audio source on this page — \
+                           open the post or player directly (not a feed with several items) \
+                           and try again."
+                    .to_string();
+            } else if lowercase.contains("sign in to confirm")
                 || lowercase.contains("not a bot")
                 || lowercase.contains(" 403")
                 || lowercase.contains("http error 403")

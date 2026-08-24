@@ -77,7 +77,9 @@ export default function SettingsView() {
   const [confirmDl, setConfirmDl] = useState(localStorage.getItem("dm-confirm") !== "off");
   const [clip, setClip] = useState(localStorage.getItem("dm-clipboard") === "on");
   const [autostart, setAutostart] = useState(false);
-  const [shutdown, setShutdown] = useState(false);
+  const [shutdown, setShutdown] = useState(localStorage.getItem("dm-shutdown") === "on");
+  const [defaultHandlers, setDefaultHandlers] = useState(false);
+  const [defaultHandlersMsg, setDefaultHandlersMsg] = useState("");
   const [av, setAv] = useState(localStorage.getItem("dm-av") === "on");
   const [metered, setMetered] = useState(localStorage.getItem("dm-metered") !== "off");
   const [awake, setAwake] = useState(localStorage.getItem("dm-awake") !== "off");
@@ -121,8 +123,36 @@ export default function SettingsView() {
   useEffect(() => {
     api.info().then((i) => setDir(i.dir)).catch(() => {});
     api.autostartEnabled().then(setAutostart).catch(() => {});
+    api.setShutdownWhenDone(localStorage.getItem("dm-shutdown") === "on").catch(() => {});
+    api.defaultHandlersActive().then(setDefaultHandlers).catch(() => {});
     document.documentElement.style.setProperty("--dm-accent", accent);
     api.setAvScan(localStorage.getItem("dm-av") === "on").catch(() => {});
+    // These backend flags are plain in-memory state (no disk persistence of their own),
+    // so they must be re-armed from localStorage on every launch — otherwise they silently
+    // revert to their Rust-side default the moment the app restarts, even though the
+    // toggle still LOOKS correctly set here (this was exactly the "shutdown" bug).
+    api.setAutoExtract(localStorage.getItem("dm-extract") === "on").catch(() => {});
+    api.setConfirmDownloads(localStorage.getItem("dm-confirm") !== "off").catch(() => {});
+    api.setClipboardWatch(localStorage.getItem("dm-clipboard") === "on").catch(() => {});
+    api.setMeteredPause(localStorage.getItem("dm-metered") !== "off").catch(() => {});
+    api.setPowerBlock(localStorage.getItem("dm-awake") !== "off").catch(() => {});
+    api.setOrganize(localStorage.getItem("dm-organize") !== "off").catch(() => {});
+    // Same reason: aria2 always launches with hardcoded defaults, so the saved
+    // performance/network options need to be re-sent every launch too.
+    const savedSpeedRaw = Number(localStorage.getItem("dm-speed") || "0");
+    const savedSpeed = Number.isFinite(savedSpeedRaw) ? savedSpeedRaw : 0;
+    const savedUa = localStorage.getItem("dm-ua") || "";
+    const savedHeader = localStorage.getItem("dm-header") || "";
+    const netOpts: Record<string, string> = {
+      "max-concurrent-downloads": localStorage.getItem("dm-max-downloads") || "5",
+      "max-connection-per-server": localStorage.getItem("dm-conns") || "16",
+      "max-overall-download-limit": savedSpeed === 0 ? "0" : `${savedSpeed}K`,
+      "all-proxy": localStorage.getItem("dm-proxy") || "",
+    };
+    if (savedUa.trim()) netOpts["user-agent"] = savedUa.trim();
+    if (savedHeader.trim()) netOpts["header"] = savedHeader.trim();
+    api.setGlobal(netOpts).catch(() => {});
+    api.setSpeedLimitState(savedSpeed !== 0, savedSpeed !== 0 ? `${savedSpeed}K` : "").catch(() => {});
     api.remoteInfo().then((r) => { setRemote(r.enabled); setRemoteUrl(r.url); }).catch(() => {});
     api.bridgeInfo().then((b) => setBridgeStatus({ running: b.running, lastPingMs: b.lastPingMs, url: b.url, protocolVersion: b.protocolVersion, pairingUntilMs: b.pairingUntilMs })).catch(() => {});
     api.extensionPaths().then(setExtPaths).catch(() => {});
@@ -635,7 +665,25 @@ export default function SettingsView() {
         <Toggle label="Start DownMan on login" checked={autostart}
           onChange={(c) => { setAutostart(c); api.setAutostart(c).catch(() => {}); }} />
         <Toggle label="Shut down PC when all downloads finish" checked={shutdown}
-          onChange={(c) => { setShutdown(c); api.setShutdownWhenDone(c).catch(() => {}); }} />
+          onChange={(c) => { setShutdown(c); localStorage.setItem("dm-shutdown", c ? "on" : "off"); api.setShutdownWhenDone(c).catch(() => {}); }} />
+        <div className="pt-1">
+          <div className="text-sm text-slate-400">Default app for magnet links, .torrent & .metalink files</div>
+          <p className="mt-1 text-sm text-slate-500">Lets browsers and file managers open these directly in DownMan instead of asking or defaulting to another app.</p>
+          <div className="mt-2 flex flex-wrap items-center gap-3">
+            <button className="btn-ghost" onClick={async () => {
+              try {
+                await api.setDefaultHandlers();
+                setDefaultHandlers(true);
+                setDefaultHandlersMsg("Done — if it doesn't show up right away, restart your browser/file manager (or log out and back in) to refresh their app list");
+              } catch (error) {
+                setDefaultHandlersMsg(String(error));
+              }
+            }}>
+              {defaultHandlers ? "Already the default" : "Set DownMan as default"}
+            </button>
+            {defaultHandlersMsg && <span className="text-[11px] text-slate-500">{defaultHandlersMsg}</span>}
+          </div>
+        </div>
         <Toggle label="Scan finished files with ClamAV (if installed)" checked={av}
           onChange={(c) => { setAv(c); localStorage.setItem("dm-av", c ? "on" : "off"); api.setAvScan(c).catch(() => {}); }} />
         <Toggle label="Auto-extract finished archives (zip, rar, 7z, tar)" checked={extract}
@@ -754,7 +802,7 @@ export default function SettingsView() {
               <div className="flex items-center gap-2">
                 <code className="flex-1 text-xs font-mono text-slate-300 bg-ink-900/60 border border-white/5 rounded px-2 py-1 truncate">{extPaths.dir}</code>
                 <button className="btn-ghost !py-1 !px-2 text-xs shrink-0"
-                  onClick={() => api.revealPath(extPaths.dir).catch(() => {})}>Open</button>
+                  onClick={() => api.openPath(extPaths.dir).catch(() => {})}>Open</button>
               </div>
             </div>
           )}
@@ -770,7 +818,7 @@ export default function SettingsView() {
               </ol>
               {extPaths && (
                 <button className="btn-primary !py-1 !px-2.5 text-xs w-full mt-1"
-                  onClick={() => api.revealPath(extPaths.dir).catch(() => {})}>
+                  onClick={() => api.openPath(extPaths.dir).catch(() => {})}>
                   Show extension folder
                 </button>
               )}
@@ -869,7 +917,7 @@ export default function SettingsView() {
         <h3 className="font-semibold">Remote control (web UI)</h3>
         <p className="text-sm text-slate-500">Control DownMan from your phone or another device on the same Wi-Fi. Anyone with the link below can add and pause downloads, so keep it private.</p>
         <Toggle label="Enable remote web UI on this network" checked={remote}
-          onChange={(c) => { setRemote(c); localStorage.setItem("dm-remote", c ? "on" : "off"); api.setRemote(c).then((r) => setRemoteUrl(r.url)).catch(() => {}); }} />
+          onChange={(c) => { setRemote(c); api.setRemote(c).then((r) => setRemoteUrl(r.url)).catch(() => {}); }} />
         {remote && remoteUrl && (
           <div className="flex items-center gap-2">
             <input readOnly value={remoteUrl} className="flex-1 bg-ink-900/60 border border-white/5 rounded-lg px-3 py-2 text-xs font-mono" />

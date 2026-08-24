@@ -20,8 +20,10 @@ mod media_jobs;
 mod media_policy;
 mod media_progress;
 mod media_routing;
+mod mime_defaults;
 mod network_policy;
 mod pending;
+mod power;
 mod preflight;
 mod profiles;
 mod queue_runtime;
@@ -40,12 +42,14 @@ mod state_db;
 mod subscriptions;
 mod system;
 mod task_utils;
+mod torrent_meta;
 mod trackers;
 mod updater;
 mod url_utils;
 
 use aria2::{ARIA2, Aria2, Snapshot};
 use autostart::{autostart_enabled, autostart_file, repair_autostart_entry, set_autostart};
+use mime_defaults::{default_handlers_active, set_default_handlers};
 #[cfg(test)]
 use autostart::{autostart_entry, desktop_exec_arg, repair_autostart_entry_at};
 use browser_bridge::{
@@ -150,7 +154,10 @@ use routing::{
 use runtime_monitor::{release_inhibitor, restore_paused, start_telemetry};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use settings::{download_dir, legacy_state_dir, load_download_dir, set_download_dir, state_dir};
+use settings::{
+    acquire_single_instance_lock, download_dir, legacy_state_dir, load_download_dir,
+    set_download_dir, snap_home_env_overrides, state_dir,
+};
 use site_grabber::{
     adopt_page_files, clear_grab_request, forget_grab_session, grab_request, grab_sessions_value,
     grabbed, grabber_cancel, grabber_download, grabber_get, grabber_start, load_grab_sessions,
@@ -192,6 +199,11 @@ static AUX_PROCESSES: OnceCell<Mutex<HashSet<u32>>> = OnceCell::new();
 static APP: OnceCell<tauri::AppHandle> = OnceCell::new();
 /// Show the confirmation dialog for browser downloads (default on).
 static ASK_BEFORE: AtomicBool = AtomicBool::new(true);
+/// Info-hash-keyed (selected files, paused) choices already made for a torrent being
+/// re-added under a new folder (see `rebuild_torrent_with_new_dir`) — consumed once
+/// by `queue_new_torrent_for_review` when metadata resolves again, so the user isn't
+/// asked to confirm the same torrent a second time.
+static PRECONFIRMED_TORRENTS: OnceCell<Mutex<HashMap<String, (String, bool)>>> = OnceCell::new();
 /// Auto-sort finished files into category subfolders (synced from the UI).
 static ORGANIZE: AtomicBool = AtomicBool::new(true);
 /// Tray "Speed limit" toggle state + the limit it applies.
@@ -246,11 +258,11 @@ fn run_on_done(action: &str) {
         "shutdown" => {
             notify("Queue finished", "All downloads done — powering off.");
             std::thread::sleep(Duration::from_secs(3));
-            let _ = Command::new("systemctl").arg("poweroff").status();
+            power::power_off();
         }
         "sleep" => {
             notify("Queue finished", "All downloads done — suspending.");
-            let _ = Command::new("systemctl").arg("suspend").status();
+            power::suspend();
         }
         "quit" => {
             notify("Queue finished", "All downloads done — closing DownMan.");
@@ -327,6 +339,13 @@ async fn import_urls(urls: Vec<String>, options: Value) -> Result<Value, String>
             continue;
         }
         if existing.contains(&url) {
+            skipped += 1;
+            continue;
+        }
+        if url.starts_with("magnet:")
+            && let Some(hash) = torrent_meta::magnet_info_hash(&url)
+            && find_torrent_duplicate(&hash, None).await.is_some()
+        {
             skipped += 1;
             continue;
         }
@@ -418,6 +437,100 @@ fn rearm_window_controls() {
             let _ = w.set_size(sz);
         }
     });
+}
+
+/// A magnet: URI, http(s) URL, or local .torrent/.metalink/.meta4 file path — what the OS
+/// hands DownMan via argv when invoked as a URI-scheme/file-type handler ("Open with
+/// DownMan" or clicking a magnet link). Anything else (flags, the exe's own path) is
+/// silently ignored. Returns whether the arg was recognized.
+fn handle_launch_arg(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    if arg.starts_with("magnet:") || arg.starts_with("http://") || arg.starts_with("https://") {
+        let uri = arg.to_string();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = add_download(vec![uri], json!({})).await {
+                report_launch_add_error(&error);
+            }
+        });
+        return true;
+    }
+    if lower.ends_with(".torrent") || lower.ends_with(".metalink") || lower.ends_with(".meta4") {
+        let Ok(bytes) = std::fs::read(arg) else {
+            return false;
+        };
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let is_torrent = lower.ends_with(".torrent");
+        tauri::async_runtime::spawn(async move {
+            let result = if is_torrent {
+                add_torrent(data, json!({})).await.map(|_| ())
+            } else {
+                add_metalink(data, json!({})).await.map(|_| ())
+            };
+            if let Err(error) = result {
+                report_launch_add_error(&error);
+            }
+        });
+        return true;
+    }
+    false
+}
+
+/// Surface an add_download/add_torrent/add_metalink failure to the user. Callers
+/// reached from OS launch args (magnet-scheme clicks, file-association opens,
+/// single-instance hand-off) have no frontend promise to reject — without this,
+/// e.g. re-adding an already-downloaded torrent failed completely silently. The OS
+/// notification alone is easy to miss (transient, subject to the desktop's own
+/// notification settings), so this also queues an in-app toast the UI already
+/// polls for, which is what actually persists long enough to be noticed.
+fn report_launch_add_error(error: &str) {
+    let message = if let Some(json) = error.strip_prefix("torrent-duplicate:") {
+        let duplicate: Value = serde_json::from_str(json).unwrap_or_default();
+        let name = duplicate
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("this torrent");
+        if duplicate.get("kind").and_then(Value::as_str) == Some("active") {
+            format!("You're already downloading {name}.")
+        } else {
+            format!("You already downloaded {name} before.")
+        }
+    } else if let Some(rest) = error.strip_prefix("conflict:") {
+        let path = rest.rsplit_once(':').map_or(rest, |(path, _)| path);
+        format!("A file already exists at {path}.")
+    } else {
+        error.to_string()
+    };
+    notify("DownMan — couldn't add download", &message);
+    focus_main();
+    if let Ok(mut queue) = pending().lock() {
+        queue.push(json!({
+            "id": format!("pend-notice-{}", now_ms()),
+            "kind": "notice", "url": "", "filename": message,
+            "size": "0", "category": "", "status": "ready",
+        }));
+    }
+}
+
+
+/// Scan launch args for the first recognized one(s) and hand each to
+/// `handle_launch_arg`, focusing the main window if anything was found — so "Open with
+/// DownMan" always brings the app forward, not just adds the download silently.
+fn handle_launch_args<I, S>(args: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut handled = false;
+    for arg in args {
+        if handle_launch_arg(arg.as_ref()) {
+            handled = true;
+        }
+    }
+    if handled {
+        focus_main();
+    }
 }
 
 static BG_NOTIFIED: AtomicBool = AtomicBool::new(false);
@@ -688,6 +801,7 @@ fn fetch_formats(
     }
     let mut cmd = Command::new(ytdlp_bin());
     cmd.env("PATH", augmented_path());
+    cmd.envs(snap_home_env_overrides());
     cmd.arg("-J").arg("--no-playlist").arg("--no-warnings");
     if let Some(rt) = js_runtime() {
         cmd.arg("--js-runtimes").arg(rt);
@@ -1824,6 +1938,14 @@ fn start_engine() -> Result<Child, String> {
         .arg(format!("--stop-with-process={}", std::process::id()))
         .arg(format!("--dir={}", dir.display()))
         .arg("--continue=true")
+        // Global, not per-download: a magnet's internally spawned real-torrent gid (via
+        // --follow-torrent) doesn't reliably inherit a per-download allow-overwrite RPC
+        // option, so a destination that already has a complete file but no .aria2 control
+        // file (e.g. re-downloading something you already have) hard-cancels with
+        // errorCode=13 instead of just restarting — and since aria2 discards that gid
+        // instead of recording it as a normal error result, nothing can watch/heal it
+        // after the fact. Setting this at startup covers every download uniformly.
+        .arg("--allow-overwrite=true")
         .arg("--max-concurrent-downloads=5")
         .arg("--max-connection-per-server=16")
         .arg("--split=16")
@@ -1916,7 +2038,7 @@ async fn handle_takeover_claim(value: Value) -> Value {
     } else {
         match start_authenticated_takeover(request, pending.cancelled.clone()).await {
             Ok(gid) if pending.cancelled.load(Ordering::Relaxed) => {
-                cancel_pending(gid);
+                cancel_pending(gid).await;
                 TakeoverClaimState {
                     outcome: "cancelled".into(),
                     gid: String::new(),
@@ -2154,12 +2276,25 @@ fn handle_bridge_add(value: &Value) -> bool {
                 });
             });
             ok = true;
+        } else if is_torrent_url && !url.is_empty() {
+            // The browser observed its own native download of this .torrent file and
+            // handed off the source URL (not the bytes) via its takeover mechanism.
+            // Fetch it ourselves so it gets the same local preview/duplicate-check/
+            // confirm treatment as a dropped or launched .torrent file, instead of
+            // blindly asking aria2 to add the bare URL (which skipped both).
+            ok = fetch_and_add_torrent_url(&url, referer.clone());
+        } else if is_magnet && !url.is_empty() {
+            // Not currently reachable from the extension (it never intercepts magnet:
+            // links), but kept consistent with every other magnet entry point rather
+            // than silently bypassing the duplicate check if that ever changes.
+            let magnet_url = url.clone();
+            ok = tauri::async_runtime::block_on(add_download(vec![magnet_url], json!({}))).is_ok();
         } else if let Some(client) = ARIA2.get() {
             let mut aria_options = serde_json::Map::new();
             if let Some(referer) = options.get("referer") {
                 aria_options.insert("referer".into(), referer.clone());
             }
-            let direct_file = url.starts_with("http") && !is_magnet && !is_torrent_url;
+            let direct_file = url.starts_with("http") && !is_magnet;
             if direct_file {
                 let filename = browser_filename
                     .clone()
@@ -2185,6 +2320,35 @@ fn handle_bridge_add(value: &Value) -> bool {
         }
     }
     ok
+}
+
+/// Fetch a `.torrent` URL ourselves (rather than handing the bare URL to aria2) so a
+/// browser-observed torrent download gets the same local preview/duplicate-check/
+/// confirm treatment as a dropped or launched `.torrent` file.
+fn fetch_and_add_torrent_url(url: &str, referer: Option<String>) -> bool {
+    let Ok(http) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+    else {
+        return false;
+    };
+    let mut request = http.get(url);
+    if let Some(referer) = referer.filter(|value| !value.is_empty()) {
+        request = request.header(reqwest::header::REFERER, referer);
+    }
+    let Ok(bytes) = request.send().and_then(|response| response.bytes()) else {
+        report_launch_add_error("Could not download the .torrent file.");
+        return false;
+    };
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    match tauri::async_runtime::block_on(add_torrent(data, json!({}))) {
+        Ok(_) => true,
+        Err(error) => {
+            report_launch_add_error(&error);
+            false
+        }
+    }
 }
 
 fn handle_bridge_get(path: &str) -> Option<BridgeReply> {
@@ -2357,6 +2521,24 @@ fn handle_bridge_post(path: &str, value: Value) -> BridgeReply {
         "/rules" => handle_bridge_rules(&value),
         "/grab" => handle_bridge_grab(&value),
         "/formats" => handle_bridge_formats(&value),
+        // A second launch (magnet link clicked, .torrent/.metalink opened) found this
+        // instance already running and forwarded its args here instead of starting a
+        // competing process — see acquire_single_instance_lock's caller in run().
+        "/launch-args" => {
+            let args: Vec<String> = value
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            handle_launch_args(args);
+            BridgeReply::json(json!({ "ok": true }))
+        }
         "/add" if value.get("kind").and_then(Value::as_str) == Some("local") => {
             handle_bridge_local(&value)
         }
@@ -2395,6 +2577,21 @@ async fn add_download(uris: Vec<String>, options: Value) -> Result<String, Strin
             .next()
             .unwrap_or("")
             .ends_with(".torrent");
+    // Same "have I already got this?" check add_torrent does for .torrent files —
+    // magnets carry their infohash right in the URI, no parsing needed. Peek at
+    // dmForce here (don't remove yet — the direct_file conflict check below also
+    // reads it; it's stripped once, near the bottom, after both checks ran).
+    let dm_force = opts.contains_key("dmForce");
+    if url0.starts_with("magnet:")
+        && !dm_force
+        && let Some(hash) = torrent_meta::magnet_info_hash(&url0)
+        && let Some(duplicate) = find_torrent_duplicate(&hash, None).await
+    {
+        return Err(format!(
+            "torrent-duplicate:{}",
+            serde_json::to_string(&duplicate).unwrap_or_default()
+        ));
+    }
     if is_torrent && !opts.contains_key("dir") {
         let tdir = download_dir().join("Torrents");
         std::fs::create_dir_all(&tdir).ok();
@@ -2588,7 +2785,29 @@ async fn remove(gid: String) -> Result<(), String> {
     if gid.starts_with("pend-") {
         return Ok(());
     }
-    client()?.remove(&gid).await.map_err(|e| e.to_string())
+    let engine = client()?;
+    engine.remove(&gid).await.map_err(|e| e.to_string())?;
+    // Flush immediately: without this, a kill within the 15s --save-session-interval
+    // window (e.g. `snap remove`, a crash) reloads the stale on-disk copy that still
+    // has this gid, and the just-removed entry reappears on next launch.
+    let _ = engine.save_session().await;
+    Ok(())
+}
+
+/// Percent-encode a tracker URL for embedding as a magnet `tr=` query value (RFC 3986
+/// unreserved characters pass through; everything else, incl. `:`/`/`, is escaped so it
+/// can't be mistaken for the magnet URI's own `&`/`=` separators).
+pub(crate) fn percent_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 #[tauri::command]
@@ -2662,6 +2881,80 @@ async fn retry_download(gid: String, cookies: Option<String>) -> Result<String, 
     let task = c.tell_status(&gid).await.map_err(|e| e.to_string())?;
     if task.get("status").and_then(|value| value.as_str()) != Some("error") {
         return Err("only failed downloads can be retried".into());
+    }
+    // BitTorrent tasks rarely carry an http `uris` entry (files come from peers, not a
+    // URL), so url_of_task is usually empty here — retrying used to always fail with
+    // "no retryable source url" for magnets. The info hash survives even after a failed
+    // download, so rebuild a magnet from it instead — including the original trackers,
+    // since a hash-only magnet forces pure-DHT peer discovery, which is often enough to
+    // exchange metadata (needs only a couple of peers) but not enough to sustain the
+    // actual download, causing it to die and vanish from the list shortly after.
+    if task.get("bittorrent").is_some() {
+        let hash = task
+            .get("infoHash")
+            .and_then(Value::as_str)
+            .filter(|hash| !hash.is_empty())
+            .ok_or("no retryable source url")?;
+        let trackers: Vec<&str> = task
+            .get("bittorrent")
+            .and_then(|bittorrent| bittorrent.get("announceList"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut magnet = format!("magnet:?xt=urn:btih:{hash}");
+        for tracker in trackers {
+            magnet.push_str("&tr=");
+            magnet.push_str(&percent_encode_component(tracker));
+        }
+        let dir = task
+            .get("dir")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(download_dir);
+        // `allow-overwrite` alone did NOT stop aria2 canceling with errorCode=13 ("file
+        // exists but a control file does not exist") — the option apparently doesn't
+        // survive the metadata-gid-to-real-gid handoff aria2 does internally for magnets.
+        // Remove the conflict directly instead: the old gid's control file is gone (we
+        // remove it below), so its leftover data can never be resumed anyway.
+        // bittorrent.info.name (the raw torrent metadata name) may not exactly match the
+        // filesystem-sanitized name aria2 actually wrote to disk — that mismatch is why
+        // this cleanup silently found nothing to delete last time (confirmed live: the
+        // folder was untouched, still there with its original timestamps). Derive the
+        // leftover path from aria2's own reported file path instead, which reflects
+        // exactly what's really on disk, no naming assumptions.
+        let leftover = task
+            .get("files")
+            .and_then(Value::as_array)
+            .and_then(|files| files.first())
+            .and_then(|file| file.get("path"))
+            .and_then(Value::as_str)
+            .map(std::path::Path::new)
+            .and_then(|path| path.strip_prefix(&dir).ok())
+            .and_then(|relative| relative.components().next())
+            .map(|component| dir.join(component.as_os_str()));
+        if let Some(leftover) = leftover {
+            if leftover.is_dir() {
+                std::fs::remove_dir_all(&leftover).ok();
+            } else if leftover.is_file() {
+                std::fs::remove_file(&leftover).ok();
+            }
+        }
+        let mut options = serde_json::Map::new();
+        options.insert("dir".into(), json!(dir.display().to_string()));
+        options.insert("allow-overwrite".into(), json!("true"));
+        let new_gid = c
+            .add_uri(vec![magnet], Value::Object(options))
+            .await
+            .map_err(|e| e.to_string())?;
+        mark_download_added(&new_gid);
+        transfer_job_metadata(&gid, &new_gid);
+        c.remove(&gid).await.map_err(|e| e.to_string())?;
+        return Ok(new_gid);
     }
     let url = url_of_task(&task);
     if !url.starts_with("http") {
@@ -2759,6 +3052,11 @@ async fn clear_gone() -> Result<u64, String> {
                 cleared.insert(gid.to_string());
             }
         }
+    }
+    if !cleared.is_empty() {
+        // Same reasoning as the single-gid `remove`/`delete_file` commands: flush now
+        // so these removals survive an abrupt kill instead of the periodic autosave.
+        let _ = c.save_session().await;
     }
     if let Ok(mut h) = history().lock() {
         h.retain(|t| {
@@ -3036,13 +3334,93 @@ fn scan_torrent_files() -> HashSet<String> {
     out
 }
 
+/// Checks whether a torrent with this infohash is already active/queued/completed, so
+/// re-adding the same torrent doesn't silently start downloading everything from
+/// scratch again — HTTP downloads already had an equivalent "file already exists"
+/// check (see the `direct_file` conflict check in `add_download`); torrents never did.
+async fn find_torrent_duplicate(info_hash: &str, exclude_gid: Option<&str>) -> Option<Value> {
+    let hash = info_hash.to_ascii_lowercase();
+    let matches = |task: &Value| {
+        task.get("infoHash")
+            .and_then(Value::as_str)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&hash))
+    };
+    if let Some(aria2) = ARIA2.get() {
+        let lists = [
+            aria2.tell_active().await.ok(),
+            aria2.tell_waiting().await.ok(),
+            aria2.tell_stopped().await.ok(),
+        ];
+        for tasks in lists.into_iter().flatten() {
+            if let Some(list) = tasks.as_array() {
+                for task in list {
+                    let gid = task.get("gid").and_then(Value::as_str).unwrap_or_default();
+                    if Some(gid) == exclude_gid || !matches(task) {
+                        continue;
+                    }
+                    return Some(json!({
+                        "kind": "active",
+                        "gid": gid,
+                        "name": task_utils::task_name(task),
+                        "status": task.get("status").cloned().unwrap_or(json!("")),
+                    }));
+                }
+            }
+        }
+    }
+    if let Ok(entries) = history::history().lock() {
+        for task in entries.iter() {
+            if matches(task) {
+                return Some(json!({
+                    "kind": "history",
+                    "name": task_utils::task_name(task),
+                    "completedAt": task.get("completedAt").cloned().unwrap_or(json!(0)),
+                }));
+            }
+        }
+    }
+    None
+}
+
 #[tauri::command]
-async fn add_torrent(data: String, options: Value) -> Result<String, String> {
+async fn add_torrent(data: String, options: Value) -> Result<Value, String> {
     let mut opts = options.as_object().cloned().unwrap_or_default();
     if !opts.contains_key("dir") {
         let tdir = download_dir().join("Torrents");
         std::fs::create_dir_all(&tdir).ok();
         opts.insert("dir".into(), json!(tdir.display().to_string()));
+    }
+    let force = opts.remove("dmForce").is_some();
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(&data)
+        .map_err(|error| format!("Could not decode the .torrent data: {error}"))?;
+    let info = torrent_meta::parse_torrent_file(&raw).ok();
+    if let Some(info) = &info
+        && !force
+        && let Some(duplicate) = find_torrent_duplicate(&info.info_hash, None).await
+    {
+        return Err(format!(
+            "torrent-duplicate:{}",
+            serde_json::to_string(&duplicate).unwrap_or_default()
+        ));
+    }
+    if let Some(info) = info
+        && ASK_BEFORE.load(Ordering::Relaxed)
+        && !force
+    {
+        let id = format!("pend-torrent-{}", now_ms());
+        if let Ok(mut queue) = pending().lock() {
+            queue.push(json!({
+                "id": id, "kind": "torrent-file", "url": "",
+                "filename": info.name, "category": "Torrents", "status": "ready",
+                "infoHash": info.info_hash, "totalSize": info.total_size,
+                "files": info.files, "data": data, "opts": Value::Object(opts),
+            }));
+        }
+        focus_main();
+        notify("DownMan — confirm torrent", &info.name);
+        return Ok(json!({ "pendingId": id }));
     }
     // Snapshot existing .torrent files so we can find — and auto-delete on
     // completion — the copy aria2 saves for this upload.
@@ -3055,7 +3433,7 @@ async fn add_torrent(data: String, options: Value) -> Result<String, String> {
     if let Some(path) = scan_torrent_files().difference(&before).next().cloned() {
         completion_watcher::track_torrent_metadata(gid.clone(), path);
     }
-    Ok(gid)
+    Ok(json!({ "gid": gid }))
 }
 
 #[tauri::command]
@@ -3328,8 +3706,186 @@ async fn confirm_pending(
     confirm_pending_direct(url, filename, dir, paused, referer).await
 }
 
+async fn confirm_pending_torrent_file(
+    item: &Value,
+    selected_files: String,
+    dir: String,
+    paused: bool,
+) -> Result<String, String> {
+    let data = item
+        .get("data")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut opts = item
+        .get("opts")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if !selected_files.trim().is_empty() {
+        opts.insert("select-file".into(), json!(selected_files));
+    }
+    if !dir.trim().is_empty() {
+        opts.insert("dir".into(), json!(dir.trim()));
+    }
+    if paused {
+        opts.insert("pause".into(), json!("true"));
+    }
+    let before = scan_torrent_files();
+    let gid = client()?
+        .add_torrent(data, Value::Object(opts))
+        .await
+        .map_err(|e| e.to_string())?;
+    mark_download_added(&gid);
+    if let Some(path) = scan_torrent_files().difference(&before).next().cloned() {
+        completion_watcher::track_torrent_metadata(gid.clone(), path);
+    }
+    Ok(gid)
+}
+
+async fn confirm_pending_torrent_magnet(
+    item: &Value,
+    selected_files: String,
+    dir: String,
+    paused: bool,
+) -> Result<String, String> {
+    let gid = item
+        .get("gid")
+        .and_then(Value::as_str)
+        .filter(|gid| !gid.is_empty())
+        .ok_or("no gid")?
+        .to_string();
+    if !dir.trim().is_empty() {
+        // aria2 already preallocated this download's files in its original folder
+        // by the time metadata arrived and we paused it for review — changeOption's
+        // `dir` only updates bookkeeping, it doesn't relocate anything on disk.
+        return rebuild_torrent_with_new_dir(&gid, dir.trim(), selected_files, paused).await;
+    }
+    if !selected_files.trim().is_empty() {
+        client()?
+            .change_option(&gid, json!({ "select-file": selected_files }))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if !paused {
+        client()?.unpause(&gid).await.map_err(|e| e.to_string())?;
+    }
+    Ok(gid)
+}
+
+/// Remove `old_gid` and re-add its torrent, rebuilt as a magnet URI from its info
+/// hash + trackers, with `dir` baked in before aria2 ever touches disk. The file
+/// selection/paused choice is stashed (keyed by info hash) and auto-applied once
+/// metadata resolves again — see `queue_new_torrent_for_review` — instead of
+/// re-prompting the user for a decision they already made.
+async fn rebuild_torrent_with_new_dir(
+    old_gid: &str,
+    dir: &str,
+    selected_files: String,
+    paused: bool,
+) -> Result<String, String> {
+    let status = client()?
+        .tell_status(old_gid)
+        .await
+        .map_err(|e| e.to_string())?;
+    let hash = status
+        .get("infoHash")
+        .and_then(Value::as_str)
+        .filter(|hash| !hash.is_empty())
+        .ok_or("no info hash")?
+        .to_string();
+    let trackers: Vec<String> = status
+        .get("bittorrent")
+        .and_then(|bittorrent| bittorrent.get("announceList"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(String::from)
+        .collect();
+    let mut magnet = format!("magnet:?xt=urn:btih:{hash}");
+    for tracker in &trackers {
+        magnet.push_str("&tr=");
+        magnet.push_str(&percent_encode_component(tracker));
+    }
+    let old_dir = status
+        .get("dir")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let leftover = status
+        .get("files")
+        .and_then(Value::as_array)
+        .and_then(|files| files.first())
+        .and_then(|file| file.get("path"))
+        .and_then(Value::as_str)
+        .map(std::path::Path::new)
+        .and_then(|path| path.strip_prefix(&old_dir).ok())
+        .and_then(|relative| relative.components().next())
+        .map(|component| std::path::Path::new(&old_dir).join(component.as_os_str()));
+    client()?.remove(old_gid).await.map_err(|e| e.to_string())?;
+    if let Some(leftover) = leftover {
+        if leftover.is_dir() {
+            std::fs::remove_dir_all(&leftover).ok();
+        } else if leftover.is_file() {
+            std::fs::remove_file(&leftover).ok();
+        }
+    }
+    if let Ok(mut map) = preconfirmed_torrents().lock() {
+        map.insert(hash.to_ascii_lowercase(), (selected_files, paused));
+    }
+    let mut options = serde_json::Map::new();
+    options.insert("dir".into(), json!(dir));
+    let new_gid = client()?
+        .add_uri(vec![magnet], Value::Object(options))
+        .await
+        .map_err(|e| e.to_string())?;
+    mark_download_added(&new_gid);
+    Ok(new_gid)
+}
+
+/// Approve a pending torrent (from a locally previewed `.torrent` file, or a magnet
+/// whose metadata just arrived) with the user's chosen file selection and folder.
 #[tauri::command]
-fn cancel_pending(id: String) {
+async fn confirm_pending_torrent(
+    id: String,
+    selected_files: String,
+    dir: String,
+    paused: bool,
+) -> Result<String, String> {
+    let item = take_pending(&id)?;
+    match item.get("kind").and_then(Value::as_str) {
+        Some("torrent-file") => {
+            confirm_pending_torrent_file(&item, selected_files, dir, paused).await
+        }
+        Some("torrent-magnet") => {
+            confirm_pending_torrent_magnet(&item, selected_files, dir, paused).await
+        }
+        _ => Err("not a pending torrent".into()),
+    }
+}
+
+#[tauri::command]
+async fn cancel_pending(id: String) {
+    // A magnet-kind pending item already has a real (paused) gid in aria2 — a plain
+    // .torrent-file-kind one doesn't exist there yet, nothing to remove for it.
+    let magnet_gid = pending()
+        .lock()
+        .ok()
+        .and_then(|jobs| {
+            jobs.iter()
+                .find(|job| job.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                .cloned()
+        })
+        .filter(|item| item.get("kind").and_then(Value::as_str) == Some("torrent-magnet"))
+        .and_then(|item| item.get("gid").and_then(Value::as_str).map(String::from));
+    if let Some(gid) = magnet_gid
+        && let Ok(aria2) = client()
+    {
+        let _ = aria2.remove(&gid).await;
+    }
     remove_pending(&id);
     if let Ok(mut transfers) = pending_auth_transfers().lock() {
         transfers.remove(&id);
@@ -3377,10 +3933,27 @@ fn open_url(url: String) -> Result<(), String> {
 #[tauri::command]
 fn reveal_path(path: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    APP.get()
-        .ok_or("no app")?
-        .opener()
-        .reveal_item_in_dir(&path)
+    let opener = APP.get().ok_or("no app")?.opener();
+    // Strict snap confinement denies the FileManager1/portal D-Bus calls
+    // reveal_item_in_dir uses outright (no snapd interface grants them), so trying it
+    // first only guarantees a logged denial every time. Skip straight to the fallback
+    // there; keep trying it first everywhere else, where it normally succeeds.
+    if std::env::var_os("SNAP").is_none() && opener.reveal_item_in_dir(&path).is_ok() {
+        return Ok(());
+    }
+    // Open the containing folder instead (same non-D-Bus mechanism as open_path) —
+    // loses the "select this exact file" nicety but actually works.
+    let target = std::path::Path::new(&path);
+    let folder = if target.is_dir() {
+        path.clone()
+    } else {
+        target
+            .parent()
+            .map(|parent| parent.display().to_string())
+            .unwrap_or_else(|| path.clone())
+    };
+    opener
+        .open_path(folder, None::<&str>)
         .map_err(|e| e.to_string())
 }
 
@@ -3502,7 +4075,12 @@ async fn delete_file(gid: String) -> Result<(), String> {
         {
             rec = Some(st);
         }
-        let _ = client()?.remove(&gid).await;
+        if let Ok(engine) = client() {
+            let _ = engine.remove(&gid).await;
+            // Same reasoning as the plain `remove` command: flush now so the deletion
+            // survives an abrupt kill instead of waiting for the periodic autosave.
+            let _ = engine.save_session().await;
+        }
     }
     if let Some(v) = rec {
         delete_task_files(&v);
@@ -3552,7 +4130,9 @@ fn postprocess_download(gid: &str, path: &str, name: &str) {
     run_on_complete(gid, path, name);
 }
 
-/// Offer a copied link as a pending download (confirm sheet + probe).
+/// Offer a copied link as a pending download (confirm sheet + probe). Magnets and
+/// `.torrent` URLs are routed through the same duplicate-check/preview treatment
+/// every other torrent entry point gets, instead of a bare, unchecked add_uri.
 fn offer_clipboard_download(url: String) {
     if let Ok(p) = pending().lock()
         && p.iter()
@@ -3560,42 +4140,54 @@ fn offer_clipboard_download(url: String) {
     {
         return;
     }
-    let id = format!("pend-{}", now_ms());
     let is_magnet = url.starts_with("magnet:");
-    let fname = if is_magnet {
-        "Magnet link".to_string()
-    } else {
-        url_filename(&url)
-    };
-    let cat = if is_magnet {
-        "Torrents".to_string()
-    } else {
-        category_of(&fname).0
-    };
+    let is_torrent_url = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .ends_with(".torrent");
+    if is_magnet {
+        notify("DownMan — copied magnet link", "Adding to your torrents…");
+        focus_main();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = add_download(vec![url], json!({})).await {
+                report_launch_add_error(&error);
+            }
+        });
+        return;
+    }
+    if is_torrent_url {
+        notify("DownMan — copied torrent link", "Fetching torrent details…");
+        focus_main();
+        let _ = fetch_and_add_torrent_url(&url, None);
+        return;
+    }
+    let id = format!("pend-{}", now_ms());
+    let fname = url_filename(&url);
+    let cat = category_of(&fname).0;
     notify("DownMan — copied link", &fname);
     if let Ok(mut p) = pending().lock() {
         p.push(json!({
             "id": id, "url": url, "filename": fname, "size": "0", "category": cat,
-            "status": if is_magnet { "ready" } else { "probing" }
+            "status": "probing"
         }));
     }
     focus_main();
-    if !is_magnet {
-        let id2 = id.clone();
-        tauri::async_runtime::spawn(async move {
-            let (fname_opt, size) = probe_url(url, None).await;
-            update_pending(&id2, |p| {
-                p["size"] = json!(size.to_string());
-                if let Some(f) = fname_opt
-                    && !f.trim().is_empty()
-                {
-                    p["category"] = json!(category_of(&f).0);
-                    p["filename"] = json!(f);
-                }
-                p["status"] = json!("ready");
-            });
+    let id2 = id.clone();
+    tauri::async_runtime::spawn(async move {
+        let (fname_opt, size) = probe_url(url, None).await;
+        update_pending(&id2, |p| {
+            p["size"] = json!(size.to_string());
+            if let Some(f) = fname_opt
+                && !f.trim().is_empty()
+            {
+                p["category"] = json!(category_of(&f).0);
+                p["filename"] = json!(f);
+            }
+            p["status"] = json!("ready");
         });
-    }
+    });
 }
 
 fn retry_media_transport(gid: &str, task: &Value, url: &str) -> bool {
@@ -3623,6 +4215,98 @@ fn retry_media_transport(gid: &str, task: &Value, url: &str) -> bool {
 
 /// Background watcher: fires completion notifications, runs AV scans, and
 /// powers off the machine when "shutdown when done" is armed.
+fn ask_before_torrents() -> bool {
+    ASK_BEFORE.load(Ordering::Relaxed)
+}
+
+fn preconfirmed_torrents() -> &'static Mutex<HashMap<String, (String, bool)>> {
+    PRECONFIRMED_TORRENTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Consumes a stashed (selected files, paused) choice for `info_hash`, if any.
+fn take_preconfirmed_torrent(info_hash: &str) -> Option<(String, bool)> {
+    if info_hash.is_empty() {
+        return None;
+    }
+    preconfirmed_torrents()
+        .lock()
+        .ok()?
+        .remove(&info_hash.to_ascii_lowercase())
+}
+
+/// Called once a magnet's metadata fetch completes and hands off to the real torrent
+/// gid — pauses it immediately and stages a "torrent-magnet" pending item (file list,
+/// size, duplicate check) so the user reviews it the same way a `.torrent` file would
+/// have been reviewed, instead of it silently starting to download in the background.
+fn queue_new_torrent_for_review(real_gid: String) {
+    tauri::async_runtime::block_on(async move {
+        let Ok(aria2) = client() else { return };
+        let _ = aria2.pause(&real_gid).await;
+        let Ok(status) = aria2.tell_status(&real_gid).await else {
+            return;
+        };
+        let info_hash = status
+            .get("infoHash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        // This gid is the result of our own remove+rebuild for a folder change
+        // (rebuild_torrent_with_new_dir) — apply the choice the user already made
+        // instead of asking them to confirm the same torrent a second time.
+        if let Some((selected_files, paused)) = take_preconfirmed_torrent(&info_hash) {
+            if !selected_files.trim().is_empty() {
+                let _ = aria2
+                    .change_option(&real_gid, json!({ "select-file": selected_files }))
+                    .await;
+            }
+            if !paused {
+                let _ = aria2.unpause(&real_gid).await;
+            }
+            mark_download_added(&real_gid);
+            return;
+        }
+        let name = task_utils::task_name(&status);
+        let files: Vec<Value> = status
+            .get("files")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|file| {
+                json!({
+                    "path": file.get("path").and_then(Value::as_str).unwrap_or(""),
+                    "size": file
+                        .get("length")
+                        .and_then(Value::as_str)
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(0),
+                })
+            })
+            .collect();
+        let total_size = status
+            .get("totalLength")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        let duplicate = if info_hash.is_empty() {
+            None
+        } else {
+            find_torrent_duplicate(&info_hash, Some(&real_gid)).await
+        };
+        let id = format!("pend-torrent-{}", now_ms());
+        if let Ok(mut queue) = pending().lock() {
+            queue.push(json!({
+                "id": id, "kind": "torrent-magnet", "url": "", "gid": real_gid,
+                "filename": name, "category": "Torrents", "status": "ready",
+                "infoHash": info_hash, "totalSize": total_size, "files": files,
+                "duplicate": duplicate,
+            }));
+        }
+        focus_main();
+        notify("DownMan — confirm torrent", &name);
+    });
+}
+
 fn start_watcher() {
     completion_watcher::start_watcher(WatcherRuntime::new(
         organize_enabled,
@@ -3632,6 +4316,8 @@ fn start_watcher() {
         retry_media_transport,
         transfer_job_metadata,
         gate_queues_blocking,
+        ask_before_torrents,
+        queue_new_torrent_for_review,
     ));
 }
 
@@ -3764,13 +4450,106 @@ where
         )
 }
 
+/// Forward this process's own launch args to the already-running instance's bridge,
+/// instead of losing them: tauri-plugin-single-instance's own D-Bus hand-off (which would
+/// normally do this) is denied under strict snap confinement, and acquire_single_instance_lock
+/// exits before that plugin ever gets a chance to run anyway. Best-effort — if the running
+/// instance can't be reached (bridge not up yet, token unreadable), the args are just lost,
+/// same as they'd be with no deep-link support at all.
+fn forward_launch_args_to_running_instance(args: Vec<String>) {
+    if args.is_empty() {
+        return;
+    }
+    let Ok(token) =
+        browser_bridge::load_or_create_bridge_token(&browser_bridge::bridge_token_file())
+    else {
+        return;
+    };
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return;
+    };
+    let _ = client
+        .post("http://127.0.0.1:6802/launch-args")
+        .header("X-DownMan-Token", token)
+        .json(&json!({ "args": args }))
+        .send();
+}
+
+/// GNOME's own idea of "primary display" (`~/.config/monitors.xml`, written by mutter
+/// whenever display settings change). Returns the primary logicalmonitor's (x, y, scale).
+/// Needed because GDK's Wayland backend has no way to report this itself — Wayland's
+/// core protocol has no "primary output" concept at all, so `gdk_display_get_primary_
+/// monitor()` (what tao's `primary_monitor()` calls) silently returns None there.
+fn gnome_primary_monitor_logical() -> Option<(f64, f64, f64)> {
+    let home = settings::real_home_dir()?;
+    let xml = std::fs::read_to_string(home.join(".config/monitors.xml")).ok()?;
+    let block = xml
+        .split("<logicalmonitor>")
+        .find(|block| block.contains("<primary>yes</primary>"))?;
+    let field = |tag: &str| -> Option<f64> {
+        let open = format!("<{tag}>");
+        let start = block.find(&open)? + open.len();
+        let end = block[start..].find("<")? + start;
+        block[start..end].trim().parse().ok()
+    };
+    Some((field("x")?, field("y")?, field("scale")?))
+}
+
+/// Computes and applies the centered position on GNOME's real primary monitor. Called
+/// both before the window is shown and again shortly after (some Wayland/GNOME setups
+/// re-place a window themselves the moment it transitions from hidden to mapped,
+/// overriding whatever position was set while it was still hidden).
+fn place_window_on_primary(win: &tauri::WebviewWindow) {
+    let target = gnome_primary_monitor_logical()
+        .and_then(|(x, y, scale)| {
+            let target_physical = (x * scale, y * scale);
+            win.available_monitors().ok()?.into_iter().min_by(|a, b| {
+                let dist = |m: &tauri::window::Monitor| {
+                    let p = *m.position();
+                    let dx = p.x as f64 - target_physical.0;
+                    let dy = p.y as f64 - target_physical.1;
+                    dx * dx + dy * dy
+                };
+                dist(a).total_cmp(&dist(b))
+            })
+        })
+        .or_else(|| win.primary_monitor().ok().flatten());
+    if let Some(monitor) = target {
+        let monitor_pos = *monitor.position();
+        let monitor_size = *monitor.size();
+        // Not win.outer_size(): while hidden/unrealized the window reports a bogus
+        // placeholder size (observed: 52x46) instead of its real dimensions. Use
+        // tauri.conf.json's own logical size (must match `windows[0].width/height`)
+        // converted with the TARGET monitor's scale factor instead.
+        let win_width = (1180.0 * monitor.scale_factor()).round() as i32;
+        let win_height = (760.0 * monitor.scale_factor()).round() as i32;
+        let x = monitor_pos.x + ((monitor_size.width as i32 - win_width) / 2).max(0);
+        let y = monitor_pos.y + ((monitor_size.height as i32 - win_height) / 2).max(0);
+        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Backstop for tauri-plugin-single-instance below, whose D-Bus name-claim check is
+    // silently denied under strict snap confinement (see acquire_single_instance_lock doc).
+    if !acquire_single_instance_lock() {
+        forward_launch_args_to_running_instance(std::env::args().skip(1).collect());
+        eprintln!("DownMan is already running.");
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|_app, argv, _cwd| {
             // Second launch: reveal the already-running (possibly hidden) window
             // instead of starting a second copy. This is the reliable way back in
             // when the tray isn't visible (GNOME without an indicator extension).
+            // Only reached when the D-Bus hand-off itself works (unconfined builds);
+            // under strict snap confinement acquire_single_instance_lock's flock check
+            // above already exited before this plugin's own detection ever fires.
+            handle_launch_args(argv.iter().skip(1).cloned());
             if !launch_requests_hidden(&argv) {
                 focus_main();
             }
@@ -3779,6 +4558,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_deep_link::init())
         .manage(SourceEditRuntime::new(transfer_job_metadata))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -3787,10 +4567,27 @@ pub fn run() {
                 api.prevent_close();
                 let _ = window.hide();
                 notify_background_once();
+            } else if let tauri::WindowEvent::Focused(true) = event {
+                // GNOME/Wayland often can't actually raise the window (see focus_main),
+                // so the Critical attention request meant as a one-shot fallback never
+                // gets auto-cleared by the compositor — the taskbar entry keeps
+                // demanding attention indefinitely. Clear it once the user does focus.
+                let _ = window.request_user_attention(None);
             }
         })
         .setup(|app| {
             APP.set(app.handle().clone()).ok();
+            #[cfg(target_os = "linux")]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                // Needed for AppImages specifically (no fixed install path to bake a static
+                // .desktop MimeType into ahead of time); harmless no-op for the deb/snap,
+                // whose bundled .desktop file already declares the scheme statically.
+                let _ = app.deep_link().register_all();
+            }
+            // This process's own launch args (e.g. invoked directly with a magnet: URI or
+            // a .torrent/.metalink file, not via a second-instance hand-off) are processed
+            // further down, once the aria2 engine is actually up.
             if let Err(error) = repair_autostart_entry() {
                 eprintln!("DownMan autostart repair: {error}");
             }
@@ -3826,6 +4623,10 @@ pub fn run() {
             start_bridge();
             start_watcher();
             restore_paused();
+            // Now that the aria2 engine is up, handle this process's own launch args (e.g.
+            // invoked directly with a magnet: URI or a .torrent/.metalink file, rather than
+            // via a second-instance hand-off through /launch-args).
+            handle_launch_args(std::env::args().skip(1));
 
             // Refresh BitTorrent trackers on launch and once a day after.
             std::thread::spawn(|| {
@@ -3857,6 +4658,17 @@ pub fn run() {
                 let _ = win.set_icon(img);
             }
 
+            // Remembering size/position across launches turned out to actively hurt on
+            // multi-monitor setups: a physical-pixel position/size captured on one
+            // screen doesn't translate correctly to a different-scale-factor screen,
+            // and can get "stuck" pinning the window to whichever monitor happens to
+            // sit at logical (0,0) — not necessarily the primary one. So: no persisted
+            // window state at all. Instead, explicitly center on the PRIMARY monitor
+            // every launch, using the tested logical size from tauri.conf.json.
+            if let Some(win) = app.get_webview_window("main") {
+                place_window_on_primary(&win);
+            }
+
             // The window is created hidden (`visible: false` in tauri.conf.json) so the
             // autostart entry — which launches us with `--hidden` — never flashes the UI
             // at login: hiding an already-visible window during setup is unreliable on
@@ -3876,6 +4688,14 @@ pub fn run() {
                 let _ = w.show();
                 let _ = w.set_focus();
                 rearm_window_controls();
+                // GNOME sometimes re-places a window itself right as it's mapped,
+                // which can undo the pre-show positioning above — reassert it shortly
+                // after show() too.
+                let w2 = w.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(150));
+                    place_window_on_primary(&w2);
+                });
             }
 
             // System tray — best-effort (some Linux desktops need an indicator extension).
@@ -3938,6 +4758,8 @@ pub fn run() {
             remote_info,
             set_autostart,
             autostart_enabled,
+            set_default_handlers,
+            default_handlers_active,
             update_trackers,
             set_download_dir,
             get_trackers,
@@ -3964,6 +4786,7 @@ pub fn run() {
             grab_sessions,
             set_confirm_downloads,
             confirm_pending,
+            confirm_pending_torrent,
             cancel_pending,
             pick_folder,
             open_path,
@@ -4457,7 +5280,7 @@ mod tests {
                 .unwrap()
                 .contains_key(&cancel_id)
         );
-        cancel_pending(cancel_id.clone());
+        cancel_pending(cancel_id.clone()).await;
         assert!(
             !pending_auth_transfers()
                 .lock()

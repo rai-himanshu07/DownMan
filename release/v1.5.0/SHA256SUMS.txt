@@ -1,0 +1,4 @@
+4894bd67b71fab748addc3164afd9c34e62a7a08aa06048ac8a219241af58e3c  downman_1.5.0_amd64.deb
+71cf108ba8a6b1fb3366a87dc5f52505e592b1b8d2e5edc6333d767c80be23d1  downman_1.5.0_amd64.AppImage
+30ad08040b89f5054812272544f3b70790f7ef85a59a66becb0befd18e44ea2f  downman-1.5.0-firefox.xpi
+3aab7fb130d775fae6e178d214b50044abef73247607a9ae9cdeff7bbbfecbeb  downman-1.5.0-chrome.zip

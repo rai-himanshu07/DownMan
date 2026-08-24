@@ -16,7 +16,7 @@ const items: { id: View; label: string; Icon: (p: { className?: string }) => Rea
 export default function Sidebar() {
   const { view, setView, connected, categories, categoryFilter, selectCategory, queues, queueFilter, selectQueue } = useStore();
   const [catsOpen, setCatsOpen] = useState(() => localStorage.getItem("dm-cats-open") === "1");
-  const [discoveryOpen, setDiscoveryOpen] = useState(() => localStorage.getItem("dm-discovery-open") !== "0");
+  const [discoveryOpen, setDiscoveryOpen] = useState(() => localStorage.getItem("dm-discovery-open") === "1");
   const [reviewCount, setReviewCount] = useState(0);
 
   useEffect(() => {

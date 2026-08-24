@@ -12,7 +12,6 @@ use once_cell::sync::OnceCell;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    process::Command,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -33,9 +32,12 @@ pub(crate) struct WatcherRuntime {
     retry_media_transport: fn(&str, &Value, &str) -> bool,
     transfer_job_metadata: fn(&str, &str),
     gate_queues: fn(),
+    ask_before_torrents: fn() -> bool,
+    queue_torrent_for_review: fn(String),
 }
 
 impl WatcherRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         organize_enabled: fn() -> bool,
         record_history: fn(Value),
@@ -44,6 +46,8 @@ impl WatcherRuntime {
         retry_media_transport: fn(&str, &Value, &str) -> bool,
         transfer_job_metadata: fn(&str, &str),
         gate_queues: fn(),
+        ask_before_torrents: fn() -> bool,
+        queue_torrent_for_review: fn(String),
     ) -> Self {
         Self {
             organize_enabled,
@@ -53,6 +57,8 @@ impl WatcherRuntime {
             retry_media_transport,
             transfer_job_metadata,
             gate_queues,
+            ask_before_torrents,
+            queue_torrent_for_review,
         }
     }
 }
@@ -104,6 +110,11 @@ pub(crate) fn start_watcher(runtime: WatcherRuntime) {
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let mut active_count = 0u64;
+            // Set when a download completes in THIS tick, so a download that starts and
+            // finishes entirely between two 2s polls (active_count never observed > 0)
+            // still triggers shutdown-when-done below, instead of only relying on the
+            // had_active transition.
+            let mut finished_now = false;
 
             if let Some(client) = ARIA2.get() {
                 if let Some(stat) = monitor_global_stat(client) {
@@ -134,6 +145,21 @@ pub(crate) fn start_watcher(runtime: WatcherRuntime) {
                         let name = task_name(task);
                         clear_retry(&url_of_task(task));
                         if is_superseded(task) {
+                            // A magnet's metadata download completing spawns the REAL
+                            // torrent via followedBy — if "ask before downloading" is
+                            // on, pause that new gid right here and queue it for the
+                            // user to review (file selection, duplicate check), the
+                            // same intent as the HTTP/.torrent-file confirm flow.
+                            if (runtime.ask_before_torrents)()
+                                && let Some(real_gid) = task
+                                    .get("followedBy")
+                                    .and_then(Value::as_array)
+                                    .and_then(|list| list.first())
+                                    .and_then(Value::as_str)
+                                    .filter(|gid| !gid.is_empty())
+                            {
+                                (runtime.queue_torrent_for_review)(real_gid.to_string());
+                            }
                             continue;
                         }
                         if let Some((final_path, extension)) = redownload::take_target(&gid) {
@@ -197,6 +223,7 @@ pub(crate) fn start_watcher(runtime: WatcherRuntime) {
                         }
                         if primed {
                             (runtime.postprocess_download)(&gid, &path, &name);
+                            finished_now = true;
                         }
                     }
 
@@ -221,6 +248,101 @@ pub(crate) fn start_watcher(runtime: WatcherRuntime) {
                             .and_then(Value::as_str)
                             .and_then(|value| value.parse::<u32>().ok())
                             .unwrap_or(0);
+                        // BitTorrent tasks never carry an http `uris` entry (the check
+                        // below excludes them entirely), so a magnet that errors has no
+                        // row/button for the user to retry from — it just sits in "error"
+                        // status, which reads as "vanished". errorCode=13 specifically
+                        // ("file exists, but a control file does not exist") happens when
+                        // the destination already holds a complete prior download with no
+                        // resumable control file; heal it the same way a manual retry
+                        // would: rebuild the magnet (info hash + original trackers, since
+                        // hash-only forces DHT-only peer discovery), clear the conflicting
+                        // leftover using aria2's own reported file path (not the raw
+                        // torrent metadata name, which may not match the sanitized
+                        // filesystem name), and re-add.
+                        if task.get("bittorrent").is_some() {
+                            if error_code == 13
+                                && let Some(hash) = task
+                                    .get("infoHash")
+                                    .and_then(Value::as_str)
+                                    .filter(|hash| !hash.is_empty())
+                            {
+                                let attempt = {
+                                    let mut attempts = retries()
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    let attempt =
+                                        attempts.entry(format!("bt:{hash}")).or_insert(0);
+                                    *attempt += 1;
+                                    *attempt
+                                };
+                                if attempt <= 3 {
+                                    let trackers: Vec<String> = task
+                                        .get("bittorrent")
+                                        .and_then(|bittorrent| bittorrent.get("announceList"))
+                                        .and_then(Value::as_array)
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(Value::as_array)
+                                        .flatten()
+                                        .filter_map(Value::as_str)
+                                        .map(String::from)
+                                        .collect();
+                                    let mut magnet = format!("magnet:?xt=urn:btih:{hash}");
+                                    for tracker in &trackers {
+                                        magnet.push_str("&tr=");
+                                        magnet
+                                            .push_str(&crate::percent_encode_component(tracker));
+                                    }
+                                    let dir = task
+                                        .get("dir")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let leftover = task
+                                        .get("files")
+                                        .and_then(Value::as_array)
+                                        .and_then(|files| files.first())
+                                        .and_then(|file| file.get("path"))
+                                        .and_then(Value::as_str)
+                                        .map(std::path::Path::new)
+                                        .and_then(|path| path.strip_prefix(&dir).ok())
+                                        .and_then(|relative| relative.components().next())
+                                        .map(|component| {
+                                            std::path::Path::new(&dir).join(component.as_os_str())
+                                        });
+                                    if let Some(leftover) = leftover {
+                                        if leftover.is_dir() {
+                                            std::fs::remove_dir_all(&leftover).ok();
+                                        } else if leftover.is_file() {
+                                            std::fs::remove_file(&leftover).ok();
+                                        }
+                                    }
+                                    let old_gid = gid.clone();
+                                    let transfer_job_metadata = runtime.transfer_job_metadata;
+                                    std::thread::spawn(move || {
+                                        let Some(client) = ARIA2.get() else {
+                                            return;
+                                        };
+                                        let mut options = serde_json::Map::new();
+                                        if !dir.is_empty() {
+                                            options.insert("dir".into(), json!(dir));
+                                        }
+                                        options.insert("allow-overwrite".into(), json!("true"));
+                                        if let Ok(new_gid) = tauri::async_runtime::block_on(
+                                            client.add_uri(vec![magnet], Value::Object(options)),
+                                        ) {
+                                            mark_download_added(&new_gid);
+                                            transfer_job_metadata(&old_gid, &new_gid);
+                                            let _ = tauri::async_runtime::block_on(
+                                                client.remove(&old_gid),
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                            continue;
+                        }
                         if !matches!(error_code, 1 | 2 | 5 | 6 | 19 | 22 | 23) {
                             continue;
                         }
@@ -323,6 +445,7 @@ pub(crate) fn start_watcher(runtime: WatcherRuntime) {
                         .unwrap_or("video")
                         .to_string();
                     (runtime.notify)("✓ Download complete", &name);
+                    finished_now = true;
                 }
             }
             if !completed_site_jobs.is_empty() {
@@ -343,10 +466,10 @@ pub(crate) fn start_watcher(runtime: WatcherRuntime) {
             if SHUTDOWN_WHEN_DONE.load(Ordering::Relaxed) {
                 if active_count > 0 {
                     had_active = true;
-                } else if had_active {
+                } else if had_active || finished_now {
                     (runtime.notify)("Shutting down", "All downloads finished — powering off.");
                     std::thread::sleep(Duration::from_secs(3));
-                    let _ = Command::new("systemctl").arg("poweroff").status();
+                    crate::power::power_off();
                     had_active = false;
                 }
             } else {

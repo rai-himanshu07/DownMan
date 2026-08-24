@@ -292,6 +292,7 @@ pub(crate) fn update_history<F: FnOnce(&mut Value)>(gid: &str, update: F) {
     save_history();
 }
 
+
 pub(crate) fn remove_from_history(gid: &str) -> Option<String> {
     let mut path = None;
     if let Ok(mut records) = history().lock()

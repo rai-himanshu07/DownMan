@@ -400,6 +400,7 @@ project and your distribution.
 | serialize-to-javascript | 0.1.2 | MIT OR Apache-2.0 |
 | serialize-to-javascript-impl | 0.1.2 | MIT OR Apache-2.0 |
 | servo_arc | 0.4.3 | MIT OR Apache-2.0 |
+| sha1 | 0.10.7 | MIT OR Apache-2.0 |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 |
 | shared_child | 1.1.1 | MIT |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
@@ -437,6 +438,7 @@ project and your distribution.
 | tauri-codegen | 2.6.3 | Apache-2.0 OR MIT |
 | tauri-macros | 2.6.3 | Apache-2.0 OR MIT |
 | tauri-plugin | 2.6.3 | Apache-2.0 OR MIT |
+| tauri-plugin-deep-link | 2.4.9 | Apache-2.0 OR MIT |
 | tauri-plugin-dialog | 2.7.1 | Apache-2.0 OR MIT |
 | tauri-plugin-fs | 2.5.1 | Apache-2.0 OR MIT |
 | tauri-plugin-notification | 2.3.3 | Apache-2.0 OR MIT |

@@ -33,9 +33,7 @@ pub(crate) fn browser_import_path_allowed(source: &Path, downloads: &Path) -> bo
 pub(crate) fn browser_import_source(path: &str) -> Result<PathBuf, String> {
     let source = std::fs::canonicalize(path)
         .map_err(|_| "browser file is no longer available".to_string())?;
-    let downloads =
-        dirs::download_dir().ok_or_else(|| "Downloads folder is unavailable".to_string())?;
-    let downloads = std::fs::canonicalize(downloads)
+    let downloads = std::fs::canonicalize(download_dir())
         .map_err(|_| "Downloads folder is unavailable".to_string())?;
     if !browser_import_path_allowed(&source, &downloads) || !source.is_file() {
         return Err("browser file must be a regular file inside Downloads".into());

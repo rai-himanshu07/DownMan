@@ -130,7 +130,7 @@ export default function DownloadCard({ t }: { t: Aria2Task }) {
               {hasPath && <MenuItem onClick={() => act(() => api.revealPath(path))}>Open folder</MenuItem>}
               {srcUrl && <MenuItem onClick={() => act(() => navigator.clipboard.writeText(srcUrl))}>Copy link</MenuItem>}
               {srcUrl && completed && <MenuItem onClick={() => act(() => api.redownload(srcUrl, path))}>Redownload</MenuItem>}
-              {srcUrl && t.status === "error" && <MenuItem onClick={() => act(() => retryTask(t.gid))}>Retry</MenuItem>}
+              {(srcUrl || t.bittorrent) && t.status === "error" && <MenuItem onClick={() => act(() => retryTask(t.gid))}>Retry</MenuItem>}
               {completed && hasPath && <MenuItem onClick={() => { setRenameVal(name); setRenaming(true); setMenuOpen(false); }}>Rename…</MenuItem>}
               {completed && hasPath && <MenuItem onClick={doMove}>Move to…</MenuItem>}
               <MenuItem onClick={() => { setShowProps(true); setMenuOpen(false); }}>Properties</MenuItem>
