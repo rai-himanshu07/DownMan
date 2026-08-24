@@ -100,12 +100,12 @@ The app writes downloads to `~/Downloads/DownMan/` and keeps app-owned state und
 npm run app:build -- --bundles deb appimage   # → src-tauri/target/release/bundle/{deb,appimage}/
 
 # .deb — pulls in aria2 + ffmpeg automatically:
-sudo apt install ./src-tauri/target/release/bundle/deb/downman_1.4.0_amd64.deb
+sudo apt install ./src-tauri/target/release/bundle/deb/downman_1.5.0_amd64.deb
 
 # AppImage — portable, but install its runtime tools yourself first:
 sudo apt install aria2 ffmpeg libfuse2t64   # libfuse2 on releases older than Ubuntu 24.04
-chmod +x ./src-tauri/target/release/bundle/appimage/downman_1.4.0_amd64.AppImage
-./src-tauri/target/release/bundle/appimage/downman_1.4.0_amd64.AppImage
+chmod +x ./src-tauri/target/release/bundle/appimage/downman_1.5.0_amd64.AppImage
+./src-tauri/target/release/bundle/appimage/downman_1.5.0_amd64.AppImage
 ```
 
 > **AppImage note:** the AppImage bundles the app + the WebKit/GTK runtime, but **not** `aria2`/`ffmpeg`
@@ -128,7 +128,7 @@ browser package under `/usr/lib/downman/extensions/`.
 **Firefox** — install the AMO-signed add-on, which stays installed permanently:
 
 - Installed from the `.deb`: open `/usr/lib/downman/extensions/DownMan-signed.xpi` in Firefox.
-- Otherwise: download `downman-1.4.0-firefox.xpi` from the
+- Otherwise: download `downman-1.5.0-firefox.xpi` from the
   [latest release](https://github.com/rai-himanshu07/DownMan/releases/latest) and open it in Firefox.
 
 Confirm the installation prompt. Do **not** use `DownMan.xpi` — it is unsigned and Firefox will
@@ -138,7 +138,7 @@ refuse it outside developer mode.
 enable *Developer mode* first:
 
 - Installed from the `.deb`: choose *Load unpacked* and select `/usr/lib/downman/extensions/`.
-- Otherwise: download `downman-1.4.0-chrome.zip` from the
+- Otherwise: download `downman-1.5.0-chrome.zip` from the
   [latest release](https://github.com/rai-himanshu07/DownMan/releases/latest) and either drag the
   ZIP onto the `chrome://extensions` page, or extract it and *Load unpacked* the extracted folder.
 
