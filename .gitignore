@@ -36,9 +36,10 @@ release/**/*.zip
 # yt-dlp sidecar copy (generated from binaries/yt-dlp by scripts/prepare_binaries.sh)
 src-tauri/binaries/downman-ytdlp-x86_64-unknown-linux-gnu
 
-# snapcraft packaging is kept out of this public repo entirely — built and
-# maintained locally only (see private notes, not tracked here).
-snap/
+# snapcraft packaging: the definition is tracked (helps Snap Store review),
+# but local build state/output stays untracked.
+snap/*
+!snap/snapcraft.yaml
 scripts/prepare_snap_source.sh
 scripts/snap_connect.sh
 scripts/snap_reinstall.sh

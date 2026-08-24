@@ -1,0 +1,128 @@
+name: downman
+title: DownMan
+summary: A modern aria2-powered download manager for Linux
+description: |
+  DownMan is a low-footprint download manager built on the aria2 engine, with
+  a Tauri + React UI: torrent/magnet support, one-click media capture (yt-dlp
+  + ffmpeg for HLS/DASH), download profiles, collections, and companion
+  browser extensions (installed separately from the Chrome/Firefox stores).
+website: https://github.com/rai-himanshu07/DownMan
+issues: https://github.com/rai-himanshu07/DownMan/issues
+contact: https://github.com/rai-himanshu07/DownMan/issues
+license: MIT
+icon: src-tauri/icons/icon.png
+base: core24
+grade: stable
+confinement: strict
+adopt-info: downman
+
+platforms:
+  amd64:
+
+# yt-dlp's --cookies-from-browser reads these hidden profile dirs directly (not
+# covered by the plain "home" interface, which excludes dotfiles/dot-dirs).
+plugs:
+  browser-cookies:
+    interface: personal-files
+    read:
+      - $HOME/.mozilla/firefox
+      - $HOME/.config/google-chrome
+      - $HOME/.config/chromium
+      - $HOME/.config/BraveSoftware/Brave-Browser
+      - $HOME/.config/microsoft-edge
+      - $HOME/.config/vivaldi
+      - $HOME/.config/opera
+  autostart-entry:
+    interface: personal-files
+    # personal-files needs read/write listed separately — write-only silently denied
+    # reads, breaking repair_autostart_entry()'s startup check and the Settings
+    # toggle's autostart_enabled() (both read this file; .ok()/is_some_and swallowed
+    # the error, so the toggle likely always showed disabled regardless of real state).
+    read:
+      - $HOME/.config/autostart
+    write:
+      - $HOME/.config/autostart
+  mime-defaults:
+    interface: personal-files
+    # "Set as default" (Settings > Automation) needs the REAL ~/.config/mimeapps.list —
+    # the plain "home" plug excludes dotfiles, so $HOME as the app sees it resolves to
+    # the isolated ~/snap/downman/<rev> copy that no other app (file manager, browser)
+    # ever reads. Same pattern as autostart-entry above.
+    read:
+      - $HOME/.config/mimeapps.list
+    write:
+      - $HOME/.config/mimeapps.list
+  display-config:
+    interface: personal-files
+    # Read-only. GDK's Wayland backend has no way to report which monitor is the
+    # GNOME-configured "primary" one (Wayland itself has no such concept) — mutter's
+    # own ~/.config/monitors.xml is the only place that's actually recorded, and it's
+    # used to center the window on the correct screen at launch instead of guessing.
+    read:
+      - $HOME/.config/monitors.xml
+
+apps:
+  downman:
+    command: usr/bin/downman
+    desktop: usr/share/applications/downman.desktop
+    extensions: [gnome]
+    plugs:
+      - network # outbound update checks, plus the loopback aria2/extension-bridge sockets
+      - network-bind # aria2 JSON-RPC (127.0.0.1:6810) and the browser-extension bridge (127.0.0.1:6802)
+      - home # non-hidden files, so ~/Downloads/DownMan stays where users expect it
+      - browser-cookies # read access to browser profile dirs for --cookies-from-browser
+      - autostart-entry # write access to ~/.config/autostart for the "run at startup" toggle
+      - mime-defaults # write access to ~/.config/mimeapps.list for the "set as default" button
+      - display-config # read access to ~/.config/monitors.xml, to center on the real primary monitor
+      - password-manager-service # Secret Service D-Bus API, to decrypt Chrome/Chromium cookie values
+      - removable-media # only needed if a user points the download dir at removable/other media
+      - unity7 # legacy launcher-progress D-Bus signal (taskbar/dock download progress)
+      - screen-inhibit-control # blocks sleep/idle while downloads are active, via org.gnome.SessionManager.Inhibit over D-Bus (not the systemd-inhibit binary)
+      - network-manager-observe # read-only "metered connection" check, to auto-pause on metered networks
+      - shutdown # on-complete suspend/poweroff, via org.freedesktop.login1.Manager over D-Bus (not the systemctl binary). NOT login-session-control — that interface's AppArmor rule only covers session methods (ActivateSession/LockSession/etc.), never PowerOff/Suspend; confirmed by reading snapd's actual interface source. allow-installation:false in snapd's base declaration — may need Canonical's manual review for a public Store listing later; works for local --dangerous installs via manual `snap connect`.
+      - system-observe # WebKitGTK's internal memory-pressure monitor reads /proc/zoneinfo
+      - hardware-observe # GStreamer's plugin scanner reads udev device data (/run/udev/data)
+
+parts:
+  nodejs:
+    # core24's apt archive only offers Node 18.x, which yt-dlp's EJS challenge-solver
+    # explicitly marks "unsupported" (confirmed via `yt-dlp -v`: "JS runtimes: node-18.19.1
+    # (unsupported)", causing every format except storyboard images to disappear). Fetch
+    # upstream's official binary instead — it's statically linked (no libnode.so.NNN split
+    # like Debian/Ubuntu's package), so just the one binary is enough.
+    plugin: nil
+    source: https://nodejs.org/dist/v22.23.2/node-v22.23.2-linux-x64.tar.xz
+    source-type: tar
+    override-build: |
+      install -D -m755 bin/node "$CRAFT_PART_INSTALL"/usr/bin/node
+
+  downman:
+    # Reuses the already-built, already-tested .deb instead of re-running the Rust/Node
+    # toolchain inside the snapcraft build environment. Run scripts/prepare_snap_source.sh
+    # (after `npm run app:build`) to populate snap/local/deb-root before `snapcraft pack`.
+    plugin: dump
+    source: snap/local/deb-root
+    override-pull: |
+      craftctl default
+      craftctl set version="$(cat "$CRAFT_PROJECT_DIR"/snap/local/version.txt)"
+    stage-packages:
+      - aria2
+      - ffmpeg
+      # core24 archive's ffmpeg links libavfilter against BLAS/LAPACK (libvmaf), but apt's
+      # "Depends" is a virtual/alternatives package snapcraft doesn't auto-resolve, so ffmpeg
+      # was crashing with "error while loading shared libraries: libblas.so.3" on every launch
+      # (confirmed via `snap run --shell downman -c 'ffmpeg -version'` and `ldd`). This silently
+      # broke yt-dlp's video+audio merge postprocessor (no error, just two unmerged files left).
+      - libblas3
+      - liblapack3
+      - unzip
+      - p7zip-full
+      - xdg-utils # xdg-open, used as a fallback by "reveal in file manager"
+    # libblas3/liblapack3's actual .so files live under alternatives subdirs (blas/, lapack/);
+    # the top-level libblas.so.3/liblapack.so.3 symlink ld.so searches for is normally created
+    # by update-alternatives in each package's postinst, which stage-packages extraction never
+    # runs. Recreate it explicitly (confirmed missing via `unsquashfs -l` after packing).
+    override-prime: |
+      craftctl default
+      ln -sf blas/libblas.so.3 "$CRAFT_PRIME"/usr/lib/x86_64-linux-gnu/libblas.so.3
+      ln -sf lapack/liblapack.so.3 "$CRAFT_PRIME"/usr/lib/x86_64-linux-gnu/liblapack.so.3
