@@ -1,4 +1,3 @@
-use crate::settings::real_home_dir;
 use std::path::{Path, PathBuf};
 
 /// MIME types/URI schemes DownMan registers a handler for via tauri.conf.json's
@@ -20,12 +19,7 @@ fn desktop_id() -> &'static str {
 }
 
 fn mimeapps_file() -> Result<PathBuf, String> {
-    let config_dir = if std::env::var_os("SNAP").is_some() {
-        real_home_dir().map(|home| home.join(".config"))
-    } else {
-        dirs::config_dir()
-    };
-    config_dir
+    dirs::config_dir()
         .map(|directory| directory.join("mimeapps.list"))
         .ok_or_else(|| "no config dir".to_string())
 }
@@ -36,7 +30,9 @@ fn upsert_default_applications(content: &str, id: &str) -> String {
     let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
     let mut pending: Vec<&str> = HANDLED_TYPES.to_vec();
 
-    let section_start = lines.iter().position(|line| line.trim() == "[Default Applications]");
+    let section_start = lines
+        .iter()
+        .position(|line| line.trim() == "[Default Applications]");
 
     if let Some(start) = section_start {
         let section_end = lines
@@ -48,11 +44,11 @@ fn upsert_default_applications(content: &str, id: &str) -> String {
             .unwrap_or(lines.len());
 
         for line in lines.iter_mut().take(section_end).skip(start + 1) {
-            if let Some((key, _)) = line.split_once('=') {
-                if let Some(position) = pending.iter().position(|type_| *type_ == key.trim()) {
-                    *line = format!("{}={id}", key.trim());
-                    pending.remove(position);
-                }
+            if let Some((key, _)) = line.split_once('=')
+                && let Some(position) = pending.iter().position(|type_| *type_ == key.trim())
+            {
+                *line = format!("{}={id}", key.trim());
+                pending.remove(position);
             }
         }
 
@@ -74,20 +70,18 @@ fn upsert_default_applications(content: &str, id: &str) -> String {
     result
 }
 
-/// Not a temp-file+rename: the "mime-defaults" personal-files plug grants access to
-/// the exact mimeapps.list path only, not sibling filenames — a rename target is
-/// denied under confinement (`mknod` on `mimeapps.list-<pid>.tmp` => EACCES).
 fn write_direct(path: &Path, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|error| error.to_string())
 }
 
-/// Makes DownMan the default handler for magnet/torrent/metalink in the REAL
-/// ~/.config/mimeapps.list. Needed because under strict snap confinement the plain
-/// "home" plug excludes dotfiles, so $HOME as seen by the app resolves to the
-/// isolated ~/snap/downman/<rev> copy that no other app (file manager, browser)
-/// ever reads — hence the dedicated "mime-defaults" personal-files plug.
 #[tauri::command]
 pub(crate) fn set_default_handlers() -> Result<(), String> {
+    if std::env::var_os("SNAP").is_some() {
+        return Err(
+            "Snap confinement cannot change system default applications; choose DownMan from your desktop's Open With or Default Applications settings"
+                .to_string(),
+        );
+    }
     let file = mimeapps_file()?;
     let current = std::fs::read_to_string(&file).unwrap_or_default();
     let updated = upsert_default_applications(&current, desktop_id());
@@ -96,6 +90,9 @@ pub(crate) fn set_default_handlers() -> Result<(), String> {
 
 #[tauri::command]
 pub(crate) fn default_handlers_active() -> bool {
+    if std::env::var_os("SNAP").is_some() {
+        return false;
+    }
     let Ok(file) = mimeapps_file() else {
         return false;
     };
@@ -114,10 +111,11 @@ pub(crate) fn default_handlers_active() -> bool {
         if !in_section {
             continue;
         }
-        if let Some((key, value)) = trimmed.split_once('=') {
-            if HANDLED_TYPES.contains(&key.trim()) && value.trim() == id {
-                satisfied += 1;
-            }
+        if let Some((key, value)) = trimmed.split_once('=')
+            && HANDLED_TYPES.contains(&key.trim())
+            && value.trim() == id
+        {
+            satisfied += 1;
         }
     }
     satisfied == HANDLED_TYPES.len()

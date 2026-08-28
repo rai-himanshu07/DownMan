@@ -490,7 +490,7 @@ export const api = {
     invoke<string>("grab_site", { url, format, referer, cookies, subs, sponsorblock, policy: { profileId, clipStart, clipEnd, livePolicy } }),
   listFormats: (url: string, referer?: string, cookies?: string) =>
     invoke<{ title: string; formats: Fmt[] }>("list_formats", { url, referer, cookies }),
-  info: () => invoke<{ dir: string }>("engine_info"),
+  info: () => invoke<{ dir: string; isSnap: boolean }>("engine_info"),
 
   // Per-download control
   setDownloadLimit: (gid: string, limit: string) =>

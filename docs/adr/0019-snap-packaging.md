@@ -22,22 +22,31 @@ source inside the snap.
   `dpkg-deb -f <deb> Version` to `snap/local/version.txt`, and `parts.downman.override-pull` reads
   it via `craftctl set version`. A `snapcraft clean` is required before repacking after a version
   bump — incremental build caching can silently keep the old version in `meta/snap.yaml`.
-- **Four `personal-files` plugs plus `shutdown`** exist because strict confinement's `home`
-  interface excludes dotfiles, and several features need exactly those hidden paths:
-  - `browser-cookies` (read-only) — yt-dlp's `--cookies-from-browser` reads real browser profile dirs.
-  - `autostart-entry` (read/write `~/.config/autostart`) — the "run at startup" toggle.
-  - `mime-defaults` (read/write `~/.config/mimeapps.list`) — the "set as default" button.
-  - `display-config` (read-only `~/.config/monitors.xml`) — centers the window on the real primary
-    monitor under Wayland, which has no API for that.
-  - `shutdown` — the optional "suspend/shut down when downloads finish" action, over
-    `org.freedesktop.login1.Manager` (see `power.rs`, ADR‑0002 update, for why this is a direct
-    D-Bus call rather than a shell-out to `systemctl`/`systemd-inhibit`).
+- **One read-only `personal-files` plug** is retained: `read-browser-cookies`. yt-dlp's
+  `--cookies-from-browser` needs the real browser profile directories, which the normal `home`
+  interface intentionally excludes. The explicit name makes the sensitive access visible to users
+  before they connect it.
+- **Autostart uses Snap's native mechanism.** `apps.downman.autostart` names the desktop file that
+  DownMan creates under `$SNAP_USER_DATA/.config/autostart`; no access to the host's
+  `~/.config/autostart` is requested.
+- **The Snap does not mutate host MIME defaults.** Its exported desktop file advertises magnet,
+  torrent, and Metalink support, so desktop settings can offer DownMan as a handler. The confined
+  build directs users to Open With / Default Applications instead of writing
+  `~/.config/mimeapps.list`.
+- **Wayland window placement is compositor-owned in the Snap.** DownMan uses Tauri's
+  `primary_monitor()` where available and otherwise leaves placement to the compositor; it does not
+  read GNOME's private `~/.config/monitors.xml`. The unpackaged and deb/AppImage builds may retain
+  the GNOME-specific fallback because they are not confined.
+- **`shutdown` is retained** for the optional "suspend/shut down when downloads finish" action,
+  over `org.freedesktop.login1.Manager` (see `power.rs` for why this is a direct D-Bus call rather
+  than a shell-out to `systemctl`/`systemd-inhibit`).
 - A further set of manual-connect plugs — `password-manager-service`, `removable-media`, `unity7`,
   `screen-inhibit-control`, `network-manager-observe`, `system-observe`, `hardware-observe` — round
   out feature parity with the `.deb` build (cookie decryption, taskbar progress, sleep inhibition,
   metered-network detection, etc.); none of these block installation.
-- **None of these are auto-connected.** Users opt in via `scripts/snap_connect.sh`, which runs
-  `snap connect` for each plug explicitly, rather than requesting Store auto-connection.
+- **Privileged plugs are not requested for auto-connection.** The local
+  `scripts/snap_connect.sh` helper keeps maintainer testing repeatable; Store users receive
+  feature-specific `snap connect` instructions in the listing/install documentation.
 
 ## Alternatives considered
 
@@ -51,10 +60,11 @@ source inside the snap.
 
 - Positive: one listing reachable from any snap-enabled distro's software center; store-managed
   updates; sandboxed by default aside from the explicitly declared plugs.
-- Negative / trade-offs: the four `personal-files` declarations plus `shutdown` are
-  **super-privileged interfaces** — snapd's base declaration blocks `allow-installation` for them
-  until Canonical approves a forum request (`forum.snapcraft.io` → store-requests →
-  privileged-interfaces), a one-time review with no fixed SLA.
-- Follow-ups / risks: **as of 2026-08-24, v1.5.0 (revision 1) is uploaded but blocked on that
-  review** — the snap cannot be installed by anyone until it clears. Update this ADR once approval
+- Negative / trade-offs: `read-browser-cookies` (`personal-files`) and `shutdown` are
+  **super-privileged interfaces** — snapd's base declaration blocks `allow-installation` until
+  Canonical approves the Store request.
+- Follow-ups / risks: **as of 2026-08-29, v1.5.0 revision 1 remains blocked on review.** Reviewer
+  feedback rejected host write access for autostart and MIME defaults and questioned the private
+  Mutter display file. Those three plugs have now been removed; a replacement revision must be
+  built and uploaded after agreeing the `read-browser-cookies` name. Update this ADR once approval
   lands (approval scope, any conditions attached, and the channel it first released to).

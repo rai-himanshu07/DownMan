@@ -3276,7 +3276,10 @@ async fn set_global_option(options: Value) -> Result<(), String> {
 
 #[tauri::command]
 fn engine_info() -> Value {
-    json!({ "dir": download_dir().display().to_string() })
+    json!({
+        "dir": download_dir().display().to_string(),
+        "isSnap": std::env::var_os("SNAP").is_some(),
+    })
 }
 
 // ---- Per-download control (P3) ----
@@ -4483,7 +4486,11 @@ fn forward_launch_args_to_running_instance(args: Vec<String>) {
 /// Needed because GDK's Wayland backend has no way to report this itself — Wayland's
 /// core protocol has no "primary output" concept at all, so `gdk_display_get_primary_
 /// monitor()` (what tao's `primary_monitor()` calls) silently returns None there.
+/// Disabled under Snap, where the compositor owns placement instead.
 fn gnome_primary_monitor_logical() -> Option<(f64, f64, f64)> {
+    if std::env::var_os("SNAP").is_some() {
+        return None;
+    }
     let home = settings::real_home_dir()?;
     let xml = std::fs::read_to_string(home.join(".config/monitors.xml")).ok()?;
     let block = xml

@@ -5,6 +5,17 @@ All notable changes to DownMan are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Use Snap's supported per-user autostart mechanism instead of requesting write access to
+  `~/.config/autostart`.
+- Remove Snap access to `~/.config/mimeapps.list` and `~/.config/monitors.xml`. Confined builds
+  now leave default-app selection and Wayland window placement to the desktop environment.
+- Rename the read-only browser profile permission to `read-browser-cookies` so its sensitive
+  purpose is explicit at manual connection time.
+
 ## [1.5.0] — 2026-08-24
 
 ### Added

@@ -8,11 +8,15 @@ import { useDialogFocus } from "../lib/useDialogFocus";
 export default function FirstRunPanel({ onDismiss }: { onDismiss: () => void }) {
   const [step, setStep] = useState(0);
   const [dir, setDir] = useState("");
+  const [isSnap, setIsSnap] = useState<boolean | null>(null);
   const [defaultHandlerDone, setDefaultHandlerDone] = useState(false);
   const [defaultHandlerMsg, setDefaultHandlerMsg] = useState("");
 
   useEffect(() => {
-    api.defaultHandlersActive().then(setDefaultHandlerDone).catch(() => {});
+    api.info().then((info) => {
+      setIsSnap(info.isSnap);
+      if (!info.isSnap) api.defaultHandlersActive().then(setDefaultHandlerDone).catch(() => {});
+    }).catch(() => setIsSnap(false));
   }, []);
 
   async function setDefaultHandler() {
@@ -66,12 +70,16 @@ export default function FirstRunPanel({ onDismiss }: { onDismiss: () => void }) 
       title: "Default app for magnet & torrent files",
       body: (
         <div className="space-y-3">
-          <p className="text-sm text-slate-400">Let your browser and file manager open magnet links and .torrent/.metalink files directly in DownMan.</p>
-          <div className="flex items-center gap-2">
-            <button className="btn-ghost text-sm" onClick={setDefaultHandler}>{defaultHandlerDone ? "Already set" : "Set as default"}</button>
-            {defaultHandlerMsg && <span className="text-xs text-slate-600">{defaultHandlerMsg}</span>}
-          </div>
-          <p className="text-xs text-slate-600">You can change this anytime in Settings → Automation.</p>
+          {isSnap ? (
+            <p className="text-sm text-slate-400">DownMan is available for magnet links and .torrent/.metalink files. Snap confinement prevents it from changing system defaults, so choose DownMan from your desktop's Open With or Default Applications settings.</p>
+          ) : isSnap === false ? (<>
+            <p className="text-sm text-slate-400">Let your browser and file manager open magnet links and .torrent/.metalink files directly in DownMan.</p>
+            <div className="flex items-center gap-2">
+              <button className="btn-ghost text-sm" onClick={setDefaultHandler}>{defaultHandlerDone ? "Already set" : "Set as default"}</button>
+              {defaultHandlerMsg && <span className="text-xs text-slate-600">{defaultHandlerMsg}</span>}
+            </div>
+            <p className="text-xs text-slate-600">You can change this anytime in Settings → Automation.</p>
+          </>) : null}
         </div>
       ),
     },

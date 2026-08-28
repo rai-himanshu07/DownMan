@@ -1,4 +1,3 @@
-use crate::settings::real_home_dir;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn desktop_exec_arg(path: &Path) -> String {
@@ -15,7 +14,9 @@ pub(crate) fn desktop_exec_arg(path: &Path) -> String {
 
 pub(crate) fn autostart_file() -> Result<PathBuf, String> {
     let config_dir = if std::env::var_os("SNAP").is_some() {
-        real_home_dir().map(|home| home.join(".config"))
+        std::env::var_os("SNAP_USER_DATA")
+            .map(PathBuf::from)
+            .map(|directory| directory.join(".config"))
     } else {
         dirs::config_dir()
     };

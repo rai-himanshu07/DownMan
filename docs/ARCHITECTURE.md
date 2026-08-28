@@ -262,8 +262,9 @@ entry points, while implementation state and behavior live with focused owner mo
 - **Application services** — `site_jobs.rs`, `site_grabber.rs`, `clipboard.rs`, `remote.rs`,
     `settings.rs`, `system.rs`, `trackers.rs`, `updater.rs`, `autostart.rs`, and `mime_defaults.rs`
     own their respective worker state, OS integration, persisted settings, bounded background
-    services, and default-handler registration for magnet/`.torrent`/`.metalink` (mimeapps.list +
-    the deep-link plugin, with a Snap-vs-deb desktop-id distinction).
+    services, and default-handler registration for magnet/`.torrent`/`.metalink`. The deb and
+    AppImage builds can update `mimeapps.list`; the Snap only advertises the handlers in its
+    exported desktop entry and leaves default selection to desktop settings (see ADR-0019).
     Site Grabber persists crawl sessions (start URL, host, child gids/paths) and recovers
     older host trees from disk plus the grabbed-URL map so the Site Grabs view can show a
     parent node. It also adopts file URLs the extension reads from a rendered page, which

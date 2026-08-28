@@ -78,6 +78,7 @@ export default function SettingsView() {
   const [clip, setClip] = useState(localStorage.getItem("dm-clipboard") === "on");
   const [autostart, setAutostart] = useState(false);
   const [shutdown, setShutdown] = useState(localStorage.getItem("dm-shutdown") === "on");
+  const [isSnap, setIsSnap] = useState<boolean | null>(null);
   const [defaultHandlers, setDefaultHandlers] = useState(false);
   const [defaultHandlersMsg, setDefaultHandlersMsg] = useState("");
   const [av, setAv] = useState(localStorage.getItem("dm-av") === "on");
@@ -121,10 +122,13 @@ export default function SettingsView() {
   const [qMsg, setQMsg] = useState("");
 
   useEffect(() => {
-    api.info().then((i) => setDir(i.dir)).catch(() => {});
+    api.info().then((info) => {
+      setDir(info.dir);
+      setIsSnap(info.isSnap);
+      if (!info.isSnap) api.defaultHandlersActive().then(setDefaultHandlers).catch(() => {});
+    }).catch(() => setIsSnap(false));
     api.autostartEnabled().then(setAutostart).catch(() => {});
     api.setShutdownWhenDone(localStorage.getItem("dm-shutdown") === "on").catch(() => {});
-    api.defaultHandlersActive().then(setDefaultHandlers).catch(() => {});
     document.documentElement.style.setProperty("--dm-accent", accent);
     api.setAvScan(localStorage.getItem("dm-av") === "on").catch(() => {});
     // These backend flags are plain in-memory state (no disk persistence of their own),
@@ -668,8 +672,11 @@ export default function SettingsView() {
           onChange={(c) => { setShutdown(c); localStorage.setItem("dm-shutdown", c ? "on" : "off"); api.setShutdownWhenDone(c).catch(() => {}); }} />
         <div className="pt-1">
           <div className="text-sm text-slate-400">Default app for magnet links, .torrent & .metalink files</div>
-          <p className="mt-1 text-sm text-slate-500">Lets browsers and file managers open these directly in DownMan instead of asking or defaulting to another app.</p>
-          <div className="mt-2 flex flex-wrap items-center gap-3">
+          {isSnap ? (
+            <p className="mt-1 text-sm text-slate-500">Snap confinement prevents apps from changing system defaults. Choose DownMan from your desktop's Open With or Default Applications settings.</p>
+          ) : isSnap === false ? (<>
+            <p className="mt-1 text-sm text-slate-500">Lets browsers and file managers open these directly in DownMan instead of asking or defaulting to another app.</p>
+            <div className="mt-2 flex flex-wrap items-center gap-3">
             <button className="btn-ghost" onClick={async () => {
               try {
                 await api.setDefaultHandlers();
@@ -682,7 +689,8 @@ export default function SettingsView() {
               {defaultHandlers ? "Already the default" : "Set DownMan as default"}
             </button>
             {defaultHandlersMsg && <span className="text-[11px] text-slate-500">{defaultHandlersMsg}</span>}
-          </div>
+            </div>
+          </>) : null}
         </div>
         <Toggle label="Scan finished files with ClamAV (if installed)" checked={av}
           onChange={(c) => { setAv(c); localStorage.setItem("dm-av", c ? "on" : "off"); api.setAvScan(c).catch(() => {}); }} />
