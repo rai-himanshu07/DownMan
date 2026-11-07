@@ -6,6 +6,13 @@ description: |
   a Tauri + React UI: torrent/magnet support, one-click media capture (yt-dlp
   + ffmpeg for HLS/DASH), download profiles, collections, and companion
   browser extensions (installed separately from the Chrome/Firefox stores).
+
+  Using a browser's signed-in session for downloads is optional and off until you
+  connect it manually: sudo snap connect downman:read-browser-secrets. This gives
+  read-only access to the profile folders of Firefox, Chrome, Chromium, Brave, Edge,
+  Vivaldi and Opera. DownMan only reads the cookie database of the browser you select,
+  through yt-dlp. Once the Store has approved the connection,
+  "snap known snap-declaration snap-name=downman" lists the exact paths.
 website: https://github.com/rai-himanshu07/DownMan
 source-code: https://github.com/rai-himanshu07/DownMan
 issues: https://github.com/rai-himanshu07/DownMan/issues
@@ -24,10 +31,27 @@ platforms:
 # yt-dlp's --cookies-from-browser reads these hidden profile dirs directly (not
 # covered by the plain "home" interface, which excludes dotfiles/dot-dirs).
 plugs:
-  read-browser-cookies:
+  read-browser-secrets:
     interface: personal-files
+    description: |
+      Read-only, manual connection. Lets yt-dlp's --cookies-from-browser read the login
+      cookies of the one browser a user selects in DownMan, so downloads can use that
+      browser's signed-in session. DownMan reads only the cookie database, but
+      personal-files grants recursive read access to each directory below, which holds
+      all of that browser's profile data (cookies, saved logins, history). The paths
+      cannot be narrowed to the cookie file: yt-dlp locates it by searching a directory
+      (it fails when given a file path), personal-files has no globs, and Firefox profile
+      folders have random names.
     read:
       - $HOME/.mozilla/firefox
+      # Firefox 147+ fresh installs use the XDG location instead of ~/.mozilla/firefox.
+      - $HOME/.config/mozilla/firefox
+      # Ubuntu's default Firefox is a snap and keeps its profile here; the "home" interface
+      # also excludes ~/snap, so this path is not reachable any other way.
+      - $HOME/snap/firefox/common/.mozilla/firefox
+      # Flatpak Firefox: the two profile locations yt-dlp searches, not the whole app data dir.
+      - $HOME/.var/app/org.mozilla.firefox/config/mozilla/firefox
+      - $HOME/.var/app/org.mozilla.firefox/.mozilla/firefox
       - $HOME/.config/google-chrome
       - $HOME/.config/chromium
       - $HOME/.config/BraveSoftware/Brave-Browser
@@ -45,7 +69,7 @@ apps:
       - network # outbound update checks, plus the loopback aria2/extension-bridge sockets
       - network-bind # aria2 JSON-RPC (127.0.0.1:6810) and the browser-extension bridge (127.0.0.1:6802)
       - home # non-hidden files, so ~/Downloads/DownMan stays where users expect it
-      - read-browser-cookies # read access to browser profile dirs for --cookies-from-browser
+      - read-browser-secrets # read access to browser profile dirs for --cookies-from-browser
       - password-manager-service # Secret Service D-Bus API, to decrypt Chrome/Chromium cookie values
       - removable-media # only needed if a user points the download dir at removable/other media
       - unity7 # legacy launcher-progress D-Bus signal (taskbar/dock download progress)

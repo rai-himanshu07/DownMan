@@ -22,10 +22,36 @@ source inside the snap.
   `dpkg-deb -f <deb> Version` to `snap/local/version.txt`, and `parts.downman.override-pull` reads
   it via `craftctl set version`. A `snapcraft clean` is required before repacking after a version
   bump — incremental build caching can silently keep the old version in `meta/snap.yaml`.
-- **One read-only `personal-files` plug** is retained: `read-browser-cookies`. yt-dlp's
+- **One read-only `personal-files` plug** is retained: `read-browser-secrets`. yt-dlp's
   `--cookies-from-browser` needs the real browser profile directories, which the normal `home`
-  interface intentionally excludes. The explicit name makes the sensitive access visible to users
-  before they connect it.
+  interface intentionally excludes. The name follows the Snap Store reviewers' request (cookies
+  carry authentication, so "secrets" is the clearer warning), and the plug's `description:` states
+  exactly what is read and why. The grant is recursive over each listed directory, so it covers the
+  whole browser profile, not only the cookie database DownMan actually reads.
+- **Firefox is covered in every layout yt-dlp searches**, because the grant is matched against the
+  exact path list and adding a path later would need another Store review: `~/.mozilla/firefox`
+  (<= 146), `~/.config/mozilla/firefox` (147+ fresh installs), `~/snap/firefox/common/.mozilla/firefox`
+  (Ubuntu's snap; the `home` interface excludes `~/snap`), and the two Flatpak profile locations
+  under `~/.var/app/org.mozilla.firefox`. The Flatpak entries are the exact subpaths, not the whole
+  app data directory. Chromium-family browsers use one path each, because yt-dlp only searches
+  `~/.config/<browser>` for them.
+- **The plug paths cannot be narrowed to cookie files** (tested against yt-dlp 2026.08.19 with
+  synthetic Chromium and Firefox profiles):
+  - yt-dlp finds the cookie database by searching a *directory* (`os.walk` for `Cookies` in
+    Chromium-family browsers, a glob for `cookies.sqlite` in Firefox). Passing the file itself, as
+    `--cookies-from-browser chrome:<profile>/Cookies`, fails with "could not find chrome cookies
+    database"; passing the profile directory works.
+  - `personal-files` has no globs, and Firefox profile folders have random names
+    (`<random>.default-release`), so they cannot be listed statically.
+  - Chromium-family profiles can be named `Default`, `Profile 1`, `Profile 2`, and so on. A
+    default-profile-only path such as `$HOME/.config/google-chrome/Default` would work only if
+    DownMan passed that profile explicitly to yt-dlp (it passes just the browser name today) and
+    would drop every other profile.
+  - On Linux, yt-dlp decrypts Chromium cookies through the keyring (`password-manager-service`),
+    not through `Local State`, so no further file is needed.
+  - Per-browser use stays opt-in: DownMan passes `--cookies-from-browser` only when the user selects
+    a browser, and the default is none. If the plug is not connected, yt-dlp exits with a "could not
+    find ... cookies database" error for that job; DownMan does not retry without cookies.
 - **Autostart uses Snap's native mechanism.** `apps.downman.autostart` names the desktop file that
   DownMan creates under `$SNAP_USER_DATA/.config/autostart`; no access to the host's
   `~/.config/autostart` is requested.
@@ -60,11 +86,15 @@ source inside the snap.
 
 - Positive: one listing reachable from any snap-enabled distro's software center; store-managed
   updates; sandboxed by default aside from the explicitly declared plugs.
-- Negative / trade-offs: `read-browser-cookies` (`personal-files`) and `shutdown` are
+- Negative / trade-offs: `read-browser-secrets` (`personal-files`) and `shutdown` are
   **super-privileged interfaces** — snapd's base declaration blocks `allow-installation` until
   Canonical approves the Store request.
 - Follow-ups / risks: **as of 2026-08-29, v1.5.0 revision 1 remains blocked on review.** Reviewer
   feedback rejected host write access for autostart and MIME defaults and questioned the private
-  Mutter display file. Those three plugs have now been removed; a replacement revision must be
-  built and uploaded after agreeing the `read-browser-cookies` name. Update this ADR once approval
-  lands (approval scope, any conditions attached, and the channel it first released to).
+  Mutter display file. Those three plugs have now been removed. On 2026-08-31 and 2026-09-01 the
+  reviewers agreed to the `shutdown` grant and to manual connection for the browser plug, conditional on the
+  `read-browser-secrets` rename and a confirmation that file-level paths are infeasible; both are
+  addressed above. The Store rejected the revision 1 upload ("Version 1.5.0 (1) ... has been
+  rejected"), so a replacement revision must be built and uploaded; revision 1 cannot be reopened.
+  Update this ADR once approval lands (approval scope, any conditions attached, and the channel it
+  first released to).

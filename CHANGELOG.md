@@ -13,8 +13,12 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   `~/.config/autostart`.
 - Remove Snap access to `~/.config/mimeapps.list` and `~/.config/monitors.xml`. Confined builds
   now leave default-app selection and Wayland window placement to the desktop environment.
-- Rename the read-only browser profile permission to `read-browser-cookies` so its sensitive
-  purpose is explicit at manual connection time.
+- Rename the read-only browser profile permission to `read-browser-secrets` so its sensitive
+  purpose is explicit at manual connection time, and document in the plug and the Store listing
+  exactly what it exposes and why it cannot be narrowed.
+- Let the browser profile permission reach Firefox profiles in every location yt-dlp searches:
+  the XDG location used by new installs, Ubuntu's Firefox snap, and Flatpak. Previously only
+  `~/.mozilla/firefox` was readable, so cookies from those installs could not be used.
 
 ## [1.5.0] — 2026-08-24
 
