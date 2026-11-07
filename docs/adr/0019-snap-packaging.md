@@ -25,8 +25,11 @@ source inside the snap.
 - **One read-only `personal-files` plug** is retained: `read-browser-secrets`. yt-dlp's
   `--cookies-from-browser` needs the real browser profile directories, which the normal `home`
   interface intentionally excludes. The name follows the Snap Store reviewers' request (cookies
-  carry authentication, so "secrets" is the clearer warning), and the plug's `description:` states
-  exactly what is read and why. The grant is recursive over each listed directory, so it covers the
+  carry authentication, so "secrets" is the clearer warning). The reviewers also asked for a plug
+  `description:` stating what is read and why, but the Store's `snap.json` schema rejects that key
+  on plugs ("Additional properties are not allowed ('description' was unexpected)", revision 2
+  upload, 2026-11-08), so the explanation lives in a comment above the plug in `snapcraft.yaml` and
+  in the Store listing text. The grant is recursive over each listed directory, so it covers the
   whole browser profile, not only the cookie database DownMan actually reads.
 - **Firefox is covered in every layout yt-dlp searches**, because the grant is matched against the
   exact path list and adding a path later would need another Store review: `~/.mozilla/firefox`

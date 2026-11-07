@@ -30,18 +30,19 @@ platforms:
 
 # yt-dlp's --cookies-from-browser reads these hidden profile dirs directly (not
 # covered by the plain "home" interface, which excludes dotfiles/dot-dirs).
+#
+# What this plug exposes (the Store's snap.json schema rejects a `description:` key on
+# plugs, so this is documented here and in the Store listing instead): read-only,
+# manual connection. It lets yt-dlp's --cookies-from-browser read the login cookies of
+# the one browser a user selects in DownMan, so downloads can use that browser's
+# signed-in session. DownMan reads only the cookie database, but personal-files grants
+# recursive read access to each directory below, which holds all of that browser's
+# profile data (cookies, saved logins, history). The paths cannot be narrowed to the
+# cookie file: yt-dlp locates it by searching a directory (it fails when given a file
+# path), personal-files has no globs, and Firefox profile folders have random names.
 plugs:
   read-browser-secrets:
     interface: personal-files
-    description: |
-      Read-only, manual connection. Lets yt-dlp's --cookies-from-browser read the login
-      cookies of the one browser a user selects in DownMan, so downloads can use that
-      browser's signed-in session. DownMan reads only the cookie database, but
-      personal-files grants recursive read access to each directory below, which holds
-      all of that browser's profile data (cookies, saved logins, history). The paths
-      cannot be narrowed to the cookie file: yt-dlp locates it by searching a directory
-      (it fails when given a file path), personal-files has no globs, and Firefox profile
-      folders have random names.
     read:
       - $HOME/.mozilla/firefox
       # Firefox 147+ fresh installs use the XDG location instead of ~/.mozilla/firefox.
