@@ -7,6 +7,14 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ## [Unreleased]
 
+### Fixed
+
+- Restore importing of files the browser finished downloading itself (`blob:` downloads, and
+  authenticated downloads left in the browser while takeover is off). 1.5.0 checked them against
+  DownMan's own save folder (`~/Downloads/DownMan`) instead of the user's Downloads folder, so every
+  import failed with "browser file must be a regular file inside Downloads". Confined Snap builds
+  now resolve that folder from the real home rather than the remapped one.
+
 ### Changed
 
 - Use Snap's supported per-user autostart mechanism instead of requesting write access to

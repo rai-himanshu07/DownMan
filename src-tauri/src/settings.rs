@@ -52,6 +52,29 @@ fn default_download_dir() -> PathBuf {
     base.join("DownMan")
 }
 
+fn downloads_root(
+    confined: bool,
+    real_home: Option<PathBuf>,
+    xdg_downloads: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if confined {
+        real_home.map(|home| home.join("Downloads"))
+    } else {
+        xdg_downloads
+    }
+}
+
+/// The folder browsers save into, which is not DownMan's own save folder. Under snap
+/// confinement dirs::download_dir() resolves inside the remapped $HOME, so the real
+/// home is used instead.
+pub(crate) fn user_downloads_dir() -> Option<PathBuf> {
+    downloads_root(
+        std::env::var_os("SNAP").is_some(),
+        real_home_dir(),
+        dirs::download_dir(),
+    )
+}
+
 pub(crate) fn legacy_state_dir() -> PathBuf {
     default_download_dir()
 }
@@ -150,4 +173,25 @@ pub(crate) fn set_download_dir(path: String) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::downloads_root;
+    use std::path::PathBuf;
+
+    #[test]
+    fn confined_builds_use_the_real_home_not_the_remapped_one() {
+        let real = Some(PathBuf::from("/home/user"));
+        let remapped = Some(PathBuf::from("/home/user/snap/downman/1/Downloads"));
+        assert_eq!(
+            downloads_root(true, real.clone(), remapped.clone()),
+            Some(PathBuf::from("/home/user/Downloads"))
+        );
+        assert_eq!(downloads_root(true, None, remapped), None);
+        assert_eq!(
+            downloads_root(false, real, Some(PathBuf::from("/data/Downloads"))),
+            Some(PathBuf::from("/data/Downloads"))
+        );
+    }
 }

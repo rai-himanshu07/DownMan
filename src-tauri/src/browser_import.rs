@@ -1,4 +1,8 @@
-use crate::{download_categories::category_of, file_naming::unique_out, settings::download_dir};
+use crate::{
+    download_categories::category_of,
+    file_naming::unique_out,
+    settings::{download_dir, user_downloads_dir},
+};
 use serde_json::{Value, json};
 use std::{
     io::Read,
@@ -33,7 +37,9 @@ pub(crate) fn browser_import_path_allowed(source: &Path, downloads: &Path) -> bo
 pub(crate) fn browser_import_source(path: &str) -> Result<PathBuf, String> {
     let source = std::fs::canonicalize(path)
         .map_err(|_| "browser file is no longer available".to_string())?;
-    let downloads = std::fs::canonicalize(download_dir())
+    let downloads =
+        user_downloads_dir().ok_or_else(|| "Downloads folder is unavailable".to_string())?;
+    let downloads = std::fs::canonicalize(downloads)
         .map_err(|_| "Downloads folder is unavailable".to_string())?;
     if !browser_import_path_allowed(&source, &downloads) || !source.is_file() {
         return Err("browser file must be a regular file inside Downloads".into());

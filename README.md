@@ -155,6 +155,21 @@ The extension defaults to the app endpoint `http://127.0.0.1:6802` (configurable
 After loading or updating it, open *DownMan → Settings → Browser*, click **Allow extension pairing**,
 then click **Pair with DownMan** in the extension popup within 60 seconds.
 
+### Downloads that need you to be signed in
+
+Some downloads only work while you are logged in to the site (for example Google Photos'
+*Download all*). By default DownMan leaves these to the browser: you will see
+**"DownMan left this download in Chrome — Authenticated takeover is disabled"**, and DownMan then
+imports the finished file from your Downloads folder (asking first if browser download
+confirmations are on). This is expected, not an error.
+
+To let DownMan download them itself instead, turn on *DownMan → Settings → Browser → Browser
+interception → **Replay authenticated GET requests in DownMan***. The browser's cookies and
+authorization headers are then replayed for that one transfer. They are kept in memory only and
+never written to aria2 sessions, the database, history, logs, or process arguments. Only plain GET
+downloads can be replayed; POST downloads always stay with the browser. Details:
+[ADR-0016](docs/adr/0016-ephemeral-authenticated-browser-takeover.md).
+
 ---
 
 ## Known issues
