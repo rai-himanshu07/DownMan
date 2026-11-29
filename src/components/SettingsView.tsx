@@ -703,6 +703,11 @@ export default function SettingsView() {
             {["none", "firefox", "chrome", "chromium", "brave", "edge", "vivaldi", "opera"].map((b) => <option key={b} value={b}>{b}</option>)}
           </select>
         </div>
+        {isSnap && cookiesBrowser !== "none" && (
+          <p className="text-xs text-slate-500">
+            Snap: allow DownMan to read {cookiesBrowser} once with <code className="font-mono">snap connect downman:read-{cookiesBrowser}-secrets</code>
+          </p>
+        )}
       </div>
 
       <div className="card p-5 space-y-3">

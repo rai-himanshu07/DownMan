@@ -8,10 +8,13 @@ description: |
   browser extensions (installed separately from the Chrome/Firefox stores).
 
   Using a browser's signed-in session for downloads is optional and off until you
-  connect it manually: sudo snap connect downman:read-browser-secrets. This gives
-  read-only access to the profile folders of Firefox, Chrome, Chromium, Brave, Edge,
-  Vivaldi and Opera. DownMan only reads the cookie database of the browser you select,
-  through yt-dlp. Once the Store has approved the connection,
+  connect that one browser manually, for example: sudo snap connect
+  downman:read-chrome-secrets. There is one permission per browser (read-firefox-secrets,
+  read-chrome-secrets, read-chromium-secrets, read-brave-secrets, read-edge-secrets,
+  read-vivaldi-secrets, read-opera-secrets), so you can grant only the browser you use
+  for authenticated downloads. Each gives read-only access to that browser's profile
+  folders. DownMan only reads the cookie database of the browser you select, through
+  yt-dlp. Once the Store has approved them,
   "snap known snap-declaration snap-name=downman" lists the exact paths.
 website: https://github.com/rai-himanshu07/DownMan
 source-code: https://github.com/rai-himanshu07/DownMan
@@ -31,17 +34,18 @@ platforms:
 # yt-dlp's --cookies-from-browser reads these hidden profile dirs directly (not
 # covered by the plain "home" interface, which excludes dotfiles/dot-dirs).
 #
-# What this plug exposes (the Store's snap.json schema rejects a `description:` key on
+# What these plugs expose (the Store's snap.json schema rejects a `description:` key on
 # plugs, so this is documented here and in the Store listing instead): read-only,
-# manual connection. It lets yt-dlp's --cookies-from-browser read the login cookies of
-# the one browser a user selects in DownMan, so downloads can use that browser's
-# signed-in session. DownMan reads only the cookie database, but personal-files grants
-# recursive read access to each directory below, which holds all of that browser's
-# profile data (cookies, saved logins, history). The paths cannot be narrowed to the
-# cookie file: yt-dlp locates it by searching a directory (it fails when given a file
-# path), personal-files has no globs, and Firefox profile folders have random names.
+# manual connection, one plug per browser so a user can grant only the browser they use
+# for authenticated downloads. A plug lets yt-dlp's --cookies-from-browser read the login
+# cookies of that browser when the user selects it in DownMan. DownMan reads only the
+# cookie database, but personal-files grants recursive read access to each directory
+# below, which holds all of that browser's profile data (cookies, saved logins, history).
+# The paths cannot be narrowed to the cookie file: yt-dlp locates it by searching a
+# directory (it fails when given a file path), personal-files has no globs, and Firefox
+# profile folders have random names. The set of browsers matches the ones DownMan offers.
 plugs:
-  read-browser-secrets:
+  read-firefox-secrets:
     interface: personal-files
     read:
       - $HOME/.mozilla/firefox
@@ -53,11 +57,29 @@ plugs:
       # Flatpak Firefox: the two profile locations yt-dlp searches, not the whole app data dir.
       - $HOME/.var/app/org.mozilla.firefox/config/mozilla/firefox
       - $HOME/.var/app/org.mozilla.firefox/.mozilla/firefox
+  read-chrome-secrets:
+    interface: personal-files
+    read:
       - $HOME/.config/google-chrome
+  read-chromium-secrets:
+    interface: personal-files
+    read:
       - $HOME/.config/chromium
+  read-brave-secrets:
+    interface: personal-files
+    read:
       - $HOME/.config/BraveSoftware/Brave-Browser
+  read-edge-secrets:
+    interface: personal-files
+    read:
       - $HOME/.config/microsoft-edge
+  read-vivaldi-secrets:
+    interface: personal-files
+    read:
       - $HOME/.config/vivaldi
+  read-opera-secrets:
+    interface: personal-files
+    read:
       - $HOME/.config/opera
 
 apps:
@@ -70,7 +92,14 @@ apps:
       - network # outbound update checks, plus the loopback aria2/extension-bridge sockets
       - network-bind # aria2 JSON-RPC (127.0.0.1:6810) and the browser-extension bridge (127.0.0.1:6802)
       - home # non-hidden files, so ~/Downloads/DownMan stays where users expect it
-      - read-browser-secrets # read access to browser profile dirs for --cookies-from-browser
+      # Read access to one browser's profile dirs each, for --cookies-from-browser <browser>
+      - read-firefox-secrets
+      - read-chrome-secrets
+      - read-chromium-secrets
+      - read-brave-secrets
+      - read-edge-secrets
+      - read-vivaldi-secrets
+      - read-opera-secrets
       - password-manager-service # Secret Service D-Bus API, to decrypt Chrome/Chromium cookie values
       - removable-media # only needed if a user points the download dir at removable/other media
       - unity7 # legacy launcher-progress D-Bus signal (taskbar/dock download progress)

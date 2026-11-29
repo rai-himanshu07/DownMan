@@ -22,22 +22,29 @@ source inside the snap.
   `dpkg-deb -f <deb> Version` to `snap/local/version.txt`, and `parts.downman.override-pull` reads
   it via `craftctl set version`. A `snapcraft clean` is required before repacking after a version
   bump — incremental build caching can silently keep the old version in `meta/snap.yaml`.
-- **One read-only `personal-files` plug** is retained: `read-browser-secrets`. yt-dlp's
-  `--cookies-from-browser` needs the real browser profile directories, which the normal `home`
-  interface intentionally excludes. The name follows the Snap Store reviewers' request (cookies
-  carry authentication, so "secrets" is the clearer warning). The reviewers also asked for a plug
-  `description:` stating what is read and why, but the Store's `snap.json` schema rejects that key
-  on plugs ("Additional properties are not allowed ('description' was unexpected)", revision 2
-  upload, 2026-11-08), so the explanation lives in a comment above the plug in `snapcraft.yaml` and
-  in the Store listing text. The grant is recursive over each listed directory, so it covers the
-  whole browser profile, not only the cookie database DownMan actually reads.
+- **One read-only `personal-files` plug per browser** — `read-firefox-secrets`,
+  `read-chrome-secrets`, `read-chromium-secrets`, `read-brave-secrets`, `read-edge-secrets`,
+  `read-vivaldi-secrets`, `read-opera-secrets` — so a user can grant only the browser they use for
+  authenticated downloads (least privilege, suggested by the Snap Store reviewers on 2026-11-16).
+  yt-dlp's `--cookies-from-browser` needs the real browser profile directories, which the normal
+  `home` interface intentionally excludes. DownMan passes yt-dlp exactly one browser name, and
+  yt-dlp reads only that browser's directories, so an unconnected plug affects only that browser.
+  The only cost is one `snap connect` per browser a user actually uses, and DownMan's Settings
+  shows the exact command for the selected browser. The `-secrets` suffix follows the reviewers'
+  request (cookies carry authentication, so "secrets" is the clearer warning). The reviewers also
+  asked for a plug `description:` stating what is read and why, but the Store's `snap.json` schema
+  rejects that key on plugs ("Additional properties are not allowed ('description' was
+  unexpected)", revision 2 upload, 2026-11-08), so the explanation lives in a comment above the
+  plugs in `snapcraft.yaml` and in the Store listing text. The grant is recursive over each listed
+  directory, so it covers the whole browser profile, not only the cookie database DownMan actually
+  reads.
 - **Firefox is covered in every layout yt-dlp searches**, because the grant is matched against the
   exact path list and adding a path later would need another Store review: `~/.mozilla/firefox`
   (<= 146), `~/.config/mozilla/firefox` (147+ fresh installs), `~/snap/firefox/common/.mozilla/firefox`
   (Ubuntu's snap; the `home` interface excludes `~/snap`), and the two Flatpak profile locations
-  under `~/.var/app/org.mozilla.firefox`. The Flatpak entries are the exact subpaths, not the whole
-  app data directory. Chromium-family browsers use one path each, because yt-dlp only searches
-  `~/.config/<browser>` for them.
+  under `~/.var/app/org.mozilla.firefox`. All five belong to `read-firefox-secrets`. The Flatpak
+  entries are the exact subpaths, not the whole app data directory. Chromium-family browsers have
+  one path and one plug each, because yt-dlp only searches `~/.config/<browser>` for them.
 - **The plug paths cannot be narrowed to cookie files** (tested against yt-dlp 2026.08.19 with
   synthetic Chromium and Firefox profiles):
   - yt-dlp finds the cookie database by searching a *directory* (`os.walk` for `Cookies` in
@@ -89,15 +96,18 @@ source inside the snap.
 
 - Positive: one listing reachable from any snap-enabled distro's software center; store-managed
   updates; sandboxed by default aside from the explicitly declared plugs.
-- Negative / trade-offs: `read-browser-secrets` (`personal-files`) and `shutdown` are
-  **super-privileged interfaces** — snapd's base declaration blocks `allow-installation` until
-  Canonical approves the Store request.
-- Follow-ups / risks: **as of 2026-08-29, v1.5.0 revision 1 remains blocked on review.** Reviewer
-  feedback rejected host write access for autostart and MIME defaults and questioned the private
-  Mutter display file. Those three plugs have now been removed. On 2026-08-31 and 2026-09-01 the
-  reviewers agreed to the `shutdown` grant and to manual connection for the browser plug, conditional on the
-  `read-browser-secrets` rename and a confirmation that file-level paths are infeasible; both are
-  addressed above. The Store rejected the revision 1 upload ("Version 1.5.0 (1) ... has been
-  rejected"), so a replacement revision must be built and uploaded; revision 1 cannot be reopened.
-  Update this ADR once approval lands (approval scope, any conditions attached, and the channel it
-  first released to).
+- Negative / trade-offs: the seven `read-<browser>-secrets` plugs (`personal-files`) and `shutdown`
+  are **super-privileged interfaces** — snapd's base declaration blocks `allow-installation` until
+  Canonical approves the Store request. Per-browser plugs cost a user one `snap connect` per
+  browser they use, and make the Store request larger (seven plug names, 11 paths in total, the
+  same set as the single-plug revision 3).
+- Follow-ups / risks: **as of 2026-11-16, no revision is released; revisions 2 and 3 were uploaded
+  on 2026-11-08 and revision 3 awaits manual review.** Reviewer feedback rejected host write access
+  for autostart and MIME defaults and questioned the private Mutter display file. Those three
+  plugs have been removed. On 2026-08-31 and 2026-09-01 the reviewers agreed to the `shutdown`
+  grant and to manual connection for the browser plug, conditional on the `-secrets` rename and a
+  confirmation that file-level paths are infeasible; both are addressed above. On 2026-11-16 the
+  reviewers suggested one plug per browser, which this ADR adopts. The Store
+  rejected the revision 1 upload ("Version 1.5.0 (1) ... has been rejected"); revision 1 cannot be
+  reopened. Update this ADR once approval lands (approval scope, any conditions attached, and the
+  channel it first released to).

@@ -21,11 +21,15 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   `~/.config/autostart`.
 - Remove Snap access to `~/.config/mimeapps.list` and `~/.config/monitors.xml`. Confined builds
   now leave default-app selection and Wayland window placement to the desktop environment.
-- Rename the read-only browser profile permission to `read-browser-secrets` so its sensitive
-  purpose is explicit at manual connection time, and document in `snapcraft.yaml` and the Store
-  listing exactly what it exposes and why it cannot be narrowed.
-- Let the browser profile permission reach Firefox profiles in every location yt-dlp searches:
-  the XDG location used by new installs, Ubuntu's Firefox snap, and Flatpak. Previously only
+- Split the read-only browser profile permission into one per browser (`read-firefox-secrets`,
+  `read-chrome-secrets`, `read-chromium-secrets`, `read-brave-secrets`, `read-edge-secrets`,
+  `read-vivaldi-secrets`, `read-opera-secrets`), so a Snap user can grant only the browser they use
+  for authenticated downloads. The `-secrets` suffix makes the sensitive purpose explicit at manual
+  connection time, and `snapcraft.yaml` and the Store listing document exactly what each exposes
+  and why it cannot be narrowed. In Snap builds, Settings shows the `snap connect` command for the
+  browser selected under *Cookies from browser*.
+- Let the Firefox permission reach Firefox profiles in every location yt-dlp searches: the XDG
+  location used by new installs, Ubuntu's Firefox snap, and Flatpak. Previously only
   `~/.mozilla/firefox` was readable, so cookies from those installs could not be used.
 
 ## [1.5.0] — 2026-08-24
