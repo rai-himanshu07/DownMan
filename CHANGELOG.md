@@ -26,8 +26,11 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   `read-vivaldi-secrets`, `read-opera-secrets`), so a Snap user can grant only the browser they use
   for authenticated downloads. The `-secrets` suffix makes the sensitive purpose explicit at manual
   connection time, and `snapcraft.yaml` and the Store listing document exactly what each exposes
-  and why it cannot be narrowed. In Snap builds, Settings shows the `snap connect` command for the
-  browser selected under *Cookies from browser*.
+  and why it cannot be narrowed. In Snap builds, every place a cookie browser can be chosen
+  (Settings, followed sources, per-download overrides) shows the `sudo snap connect` command for
+  the selected browser.
+- Show why the Add dialog's *Video & subtitles…* quality list could not load (for example an
+  unreadable browser profile) instead of silently showing an empty list.
 - Let the Firefox permission reach Firefox profiles in every location yt-dlp searches: the XDG
   location used by new installs, Ubuntu's Firefox snap, and Flatpak. Previously only
   `~/.mozilla/firefox` was readable, so cookies from those installs could not be used.

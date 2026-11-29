@@ -6,6 +6,7 @@ import { I } from "./icons";
 import { useDialogFocus } from "../lib/useDialogFocus";
 import PreDownloadSheet from "./PreDownloadSheet";
 import CollectionInspector from "./CollectionInspector";
+import SnapCookieHint from "./SnapCookieHint";
 import { parseTorrentDuplicate } from "./downloadShared";
 
 interface Link { url: string; host: string; type: string }
@@ -67,6 +68,7 @@ export default function AddModal({ onClose }: { onClose: () => void }) {
   const [torrentDup, setTorrentDup] = useState<{ url: string; detail: TorrentDuplicate } | null>(null);
   const [vid, setVid] = useState(false);
   const [fmts, setFmts] = useState<{ title: string; formats: Fmt[] } | null>(null);
+  const [fmtError, setFmtError] = useState("");
   const [fsel, setFsel] = useState("");
   const [subs, setSubs] = useState(false);
   const [sb, setSb] = useState(false);
@@ -97,9 +99,13 @@ export default function AddModal({ onClose }: { onClose: () => void }) {
     if (!single) return;
     setVid(true);
     setFmts(null);
+    setFmtError("");
     api.listFormats(single, referer.trim() || undefined, localStorage.getItem("dm-cookies-browser") || undefined)
       .then((r) => { setFmts(r); setFsel(r.formats?.[0]?.selector || "best"); })
-      .catch(() => setFmts({ title: "", formats: [] }));
+      .catch((error) => {
+        setFmtError(String(error).replace(/^Error:\s*/, "").slice(0, 300));
+        setFmts({ title: "", formats: [] });
+      });
   }
   function downloadVideo() {
     if (!single) return;
@@ -293,7 +299,9 @@ export default function AddModal({ onClose }: { onClose: () => void }) {
               </div>
             ) : (
               <div className="rounded-lg border border-white/5 p-3 space-y-2">
-                <div className="text-xs text-slate-400 truncate">{fmts ? (fmts.title || "Choose a quality") : "Fetching available formats…"}</div>
+                <div className="text-xs text-slate-400 truncate">{fmts ? (fmts.title || (fmtError ? "Couldn't load the quality list" : "Choose a quality")) : "Fetching available formats…"}</div>
+                {fmtError && <div className="text-xs text-rose-300 break-words">{fmtError}</div>}
+                {/cookies database/i.test(fmtError) && <SnapCookieHint browser={localStorage.getItem("dm-cookies-browser") || ""} />}
                 {fmts && fmts.formats.length > 0 && (
                   <div className="relative">
                     <select value={fsel} onChange={(e) => setFsel(e.target.value)}

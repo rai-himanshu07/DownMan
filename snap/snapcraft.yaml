@@ -13,9 +13,10 @@ description: |
   read-chrome-secrets, read-chromium-secrets, read-brave-secrets, read-edge-secrets,
   read-vivaldi-secrets, read-opera-secrets), so you can grant only the browser you use
   for authenticated downloads. Each gives read-only access to that browser's profile
-  folders. DownMan only reads the cookie database of the browser you select, through
-  yt-dlp. Once the Store has approved them,
-  "snap known snap-declaration snap-name=downman" lists the exact paths.
+  folders. Browsers other than Firefox also need: sudo snap connect
+  downman:password-manager-service, so their cookies can be decrypted. DownMan only reads
+  the cookie database of the browser you select, through yt-dlp. Once the Store has
+  approved them, "snap known snap-declaration snap-name=downman" lists the exact paths.
 website: https://github.com/rai-himanshu07/DownMan
 source-code: https://github.com/rai-himanshu07/DownMan
 issues: https://github.com/rai-himanshu07/DownMan/issues

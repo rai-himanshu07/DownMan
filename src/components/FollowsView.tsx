@@ -3,6 +3,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { api, DownloadProfile, ReviewPage, SearchPage, Subscription } from "../lib/api";
 import { toast } from "../lib/toast";
 import { I } from "./icons";
+import SnapCookieHint from "./SnapCookieHint";
 
 const PAGE_SIZE = 50;
 
@@ -104,6 +105,7 @@ export default function FollowsView() {
               <Select label="Cookies from browser" value={draft.cookiesBrowser} onChange={(cookiesBrowser) => setDraft({ ...draft, cookiesBrowser })} options={[["", "None"], ...["firefox", "chrome", "chromium", "brave", "edge", "vivaldi", "opera"].map((browser) => [browser, browser])]} />
               <Field label="Automatic M3U target"><input value={draft.m3uTarget} onChange={(event) => setDraft({ ...draft, m3uTarget: event.target.value })} className="control font-mono" placeholder="Optional file path" /></Field>
             </div>
+            <SnapCookieHint browser={draft.cookiesBrowser} />
             {draft.action === "auto" && <div className="border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">Auto-download bypasses the Review Inbox. Archive identity and the per-poll cap still prevent duplicate storms.</div>}
             <div className="flex flex-wrap gap-3"><label className="flex items-center gap-2 text-sm text-slate-400"><input type="checkbox" checked={draft.enabled} onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })} />Enabled</label><label className="flex items-center gap-2 text-sm text-slate-400"><input type="checkbox" checked={draft.notify} onChange={(event) => setDraft({ ...draft, notify: event.target.checked })} />Notify on new matches</label></div>
             <div className="flex flex-wrap items-center gap-2"><button className="btn-primary" onClick={saveSource}>Save source</button>{sources.some((item) => item.id === draft.id) && <button className="btn-ghost" disabled={draft.running} onClick={runNow}>Run now</button>}{sources.some((item) => item.id === draft.id) && <button className="btn-ghost" onClick={exportM3u}>Export M3U</button>}{sources.some((item) => item.id === draft.id) && <button className="btn-ghost text-rose-300" onClick={deleteSource}><I.Trash className="w-4 h-4" /> Delete</button>}</div>

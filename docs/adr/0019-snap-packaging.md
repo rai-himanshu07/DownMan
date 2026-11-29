@@ -29,8 +29,12 @@ source inside the snap.
   yt-dlp's `--cookies-from-browser` needs the real browser profile directories, which the normal
   `home` interface intentionally excludes. DownMan passes yt-dlp exactly one browser name, and
   yt-dlp reads only that browser's directories, so an unconnected plug affects only that browser.
-  The only cost is one `snap connect` per browser a user actually uses, and DownMan's Settings
-  shows the exact command for the selected browser. The `-secrets` suffix follows the reviewers'
+  The only cost is one `snap connect` per browser a user actually uses (Chromium-family browsers
+  also need the existing `password-manager-service` plug, because their cookies are encrypted with
+  a key in the desktop keyring — confirmed with yt-dlp's cookie version breakdown on a real Chrome
+  profile; Firefox cookies are not encrypted). DownMan shows the exact command wherever a cookie
+  browser can be chosen (Settings, followed sources, per-download overrides), plus the yt-dlp
+  error in the Add dialog when the lookup fails. The `-secrets` suffix follows the reviewers'
   request (cookies carry authentication, so "secrets" is the clearer warning). The reviewers also
   asked for a plug `description:` stating what is read and why, but the Store's `snap.json` schema
   rejects that key on plugs ("Additional properties are not allowed ('description' was

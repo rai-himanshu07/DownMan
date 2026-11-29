@@ -5,6 +5,7 @@ import { fmtBytes } from "../lib/format";
 import { toast } from "../lib/toast";
 import { queueOf, taskUrl, useStore } from "../store";
 import { I } from "./icons";
+import SnapCookieHint from "./SnapCookieHint";
 
 export const catColor: Record<string, string> = {
   video: "text-magenta-400", audio: "text-aurora-300", image: "text-lime-400",
@@ -649,6 +650,7 @@ function JobPolicyEditor({ t }: { t: Aria2Task }) {
         <PolicyField label={network.hasPassword ? "Replace saved password" : "HTTP password"}><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder={network.hasPassword ? "Saved; enter to replace" : "Not stored"} className="control !py-1.5 text-xs" /></PolicyField>
         <PolicyField label="Metered network"><select value={network.meteredBehavior || "inherit"} onChange={(event) => setNetwork({ ...network, meteredBehavior: event.target.value as NetworkOverride["meteredBehavior"] })} className="control !py-1.5 text-xs"><option value="inherit">Inherit global</option><option value="pause">Always pause</option><option value="ignore">Ignore metered pause</option></select></PolicyField>
       </div>
+      <SnapCookieHint browser={network.cookiesBrowser} />
       <PolicyField label="Headers"><textarea value={network.headers.join("\n")} onChange={(event) => setNetwork({ ...network, headers: event.target.value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean) })} placeholder="One header per line" className="control min-h-16 resize-y !py-1.5 text-xs font-mono" /></PolicyField>
       <div className="flex flex-wrap items-center gap-2"><button className="btn-primary !py-1.5 text-xs" onClick={savePolicy}>Apply overrides</button><button className="btn-ghost !py-1.5 text-xs" onClick={clearPolicy}>Clear overrides</button>{message && <span className="text-[11px] text-slate-500 break-words">{message}</span>}</div>
     </div>

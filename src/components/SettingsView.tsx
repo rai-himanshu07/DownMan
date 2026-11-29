@@ -8,6 +8,7 @@ import { I } from "./icons";
 import clsx from "clsx";
 import ImportModal from "./ImportModal";
 import ProfileSettings from "./ProfileSettings";
+import SnapCookieHint from "./SnapCookieHint";
 import AboutView from "./AboutView";
 import { PAPER_BG, SIGNAL_ACCENT, SIGNAL_BG } from "../lib/theme";
 
@@ -703,11 +704,7 @@ export default function SettingsView() {
             {["none", "firefox", "chrome", "chromium", "brave", "edge", "vivaldi", "opera"].map((b) => <option key={b} value={b}>{b}</option>)}
           </select>
         </div>
-        {isSnap && cookiesBrowser !== "none" && (
-          <p className="text-xs text-slate-500">
-            Snap: allow DownMan to read {cookiesBrowser} once with <code className="font-mono">snap connect downman:read-{cookiesBrowser}-secrets</code>
-          </p>
-        )}
+        <SnapCookieHint browser={cookiesBrowser} />
       </div>
 
       <div className="card p-5 space-y-3">
