@@ -7,6 +7,12 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ## [Unreleased]
 
+### Added
+
+- Publish DownMan on the Snap Store (`sudo snap install downman`, 1.5.0 in `latest/stable`).
+  The README now covers installing the snap and the optional permissions it needs, and shows the
+  Snap Store badge.
+
 ### Fixed
 
 - Restore importing of files the browser finished downloading itself (`blob:` downloads, and

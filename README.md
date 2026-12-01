@@ -2,6 +2,17 @@
   <img src="branding/logo.png" alt="DownMan" width="200">
 </p>
 
+<p align="center">
+  <a href="https://snapcraft.io/downman"><img alt="Get it from the Snap Store" src="https://snapcraft.io/static/images/badges/en/snap-store-black.svg"></a>
+</p>
+
+<p align="center">
+  <a href="https://snapcraft.io/downman"><img alt="Snap Store version" src="https://img.shields.io/snapcraft/v/downman/latest/stable?logo=snapcraft"></a>
+  <a href="https://github.com/rai-himanshu07/DownMan/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/rai-himanshu07/DownMan"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <img alt="Platform: Linux x86_64" src="https://img.shields.io/badge/platform-Linux%20x86__64-informational">
+</p>
+
 A modern, low‑footprint **download manager for Linux**, built on the
 [aria2](https://aria2.github.io/) engine — a fast, click‑to‑grab download experience with a custom UI,
 torrent/magnet support, smart media capture, and companion browser extensions.
@@ -37,6 +48,41 @@ That's it! The installer automatically pulls in the two helper tools DownMan nee
 
 **Update** later by downloading the newer `.deb` and running the same command.
 **Uninstall** any time with `sudo apt remove downman`.
+
+---
+
+## Install from the Snap Store
+
+DownMan is also on the [Snap Store](https://snapcraft.io/downman) for any snap-enabled
+distribution, and the snap updates itself. It is one command:
+
+```bash
+sudo snap install downman
+```
+
+Then open **DownMan** from the app grid. Remove it with `sudo snap remove downman`.
+
+The snap is strictly confined. Downloading, torrents, and browser-extension capture work straight
+away. A few optional features need access that you grant once with `snap connect`:
+
+| To use… | Run once |
+| --- | --- |
+| Signed-in video sites with **Firefox** cookies | `sudo snap connect downman:read-firefox-secrets` |
+| Signed-in video sites with **Chrome** cookies | `sudo snap connect downman:read-chrome-secrets` and `sudo snap connect downman:password-manager-service` |
+| Cookies from Chromium, Brave, Edge, Vivaldi or Opera | the same two commands, with `read-chromium-secrets`, `read-brave-secrets`, `read-edge-secrets`, `read-vivaldi-secrets` or `read-opera-secrets` |
+| Suspend or shut down when downloads finish | `sudo snap connect downman:shutdown` |
+| Save downloads to a USB drive or other media | `sudo snap connect downman:removable-media` |
+| Pause on metered connections | `sudo snap connect downman:network-manager-observe` |
+
+Each `read-…-secrets` permission is read-only and covers one browser's profile folder, so grant
+only the browser you use. DownMan reads just that browser's cookie database, and only when you pick
+the browser under *Settings → Automation → Cookies from browser*; the app shows the exact command
+for your choice. Chromium-family browsers also need `password-manager-service` to decrypt their
+cookies, and Firefox does not. The reasoning, and what each permission can see, is in
+[ADR‑0019](docs/adr/0019-snap-packaging.md).
+
+> **Snap or `.deb`?** Both are the same app. The `.deb` has no sandbox, so nothing above needs
+> connecting; the snap trades a few one-time commands for automatic updates and confinement.
 
 ---
 
@@ -128,6 +174,8 @@ browser package under `/usr/lib/downman/extensions/`.
 **Firefox** — install the AMO-signed add-on, which stays installed permanently:
 
 - Installed from the `.deb`: open `/usr/lib/downman/extensions/DownMan-signed.xpi` in Firefox.
+- Installed from the Snap: the same files are under `/snap/downman/current/usr/lib/downman/extensions/`
+  (copy `DownMan-signed.xpi` to your home folder first if your browser cannot open files under `/snap`).
 - Otherwise: download `downman-1.5.0-firefox.xpi` from the
   [latest release](https://github.com/rai-himanshu07/DownMan/releases/latest) and open it in Firefox.
 
@@ -138,6 +186,7 @@ refuse it outside developer mode.
 enable *Developer mode* first:
 
 - Installed from the `.deb`: choose *Load unpacked* and select `/usr/lib/downman/extensions/`.
+- Installed from the Snap: choose *Load unpacked* and select `/snap/downman/current/usr/lib/downman/extensions/`.
 - Otherwise: download `downman-1.5.0-chrome.zip` from the
   [latest release](https://github.com/rai-himanshu07/DownMan/releases/latest) and either drag the
   ZIP onto the `chrome://extensions` page, or extract it and *Load unpacked* the extracted folder.

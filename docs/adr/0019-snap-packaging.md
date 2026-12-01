@@ -105,14 +105,16 @@ source inside the snap.
   Canonical approves the Store request. Per-browser plugs cost a user one `snap connect` per
   browser they use, and make the Store request larger (seven plug names, 11 paths in total, the
   same set as the single-plug revision 3).
-- Follow-ups / risks: **as of 2026-11-29, no revision is released.** Revision 1 was rejected,
-  revision 2 failed schema processing, and revision 3 (single plug, 2026-11-08) is superseded by
-  **revision 4** (seven per-browser plugs, 2026-11-29), which awaits manual review. Reviewer feedback rejected host write access
+- Follow-ups / risks: **as of 2026-12-01, revision 4 is released to `latest/stable` (1.5.0)** after
+  Store review approved it. Revision 1 was rejected, revision 2 failed schema processing, and
+  revision 3 (single plug, 2026-11-08) was superseded by **revision 4** (seven per-browser plugs,
+  uploaded 2026-11-29). Reviewer feedback rejected host write access
   for autostart and MIME defaults and questioned the private Mutter display file. Those three
   plugs have been removed. On 2026-08-31 and 2026-09-01 the reviewers agreed to the `shutdown`
   grant and to manual connection for the browser plug, conditional on the `-secrets` rename and a
   confirmation that file-level paths are infeasible; both are addressed above. On 2026-11-16 the
   reviewers suggested one plug per browser, which this ADR adopts. The Store
   rejected the revision 1 upload ("Version 1.5.0 (1) ... has been rejected"); revision 1 cannot be
-  reopened. Update this ADR once approval lands (approval scope, any conditions attached, and the
-  channel it first released to).
+  reopened. Any conditions the reviewers attached to the approval should be recorded here. Future
+  revisions that add or change a plug or its paths need a new review, because the grant is matched
+  against the exact plug and path list.
