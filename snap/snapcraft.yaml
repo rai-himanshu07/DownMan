@@ -1,22 +1,51 @@
 name: downman
 title: DownMan
-summary: A modern aria2-powered download manager for Linux
+summary: Fast download manager - torrents, video capture, browser extensions
 description: |
-  DownMan is a low-footprint download manager built on the aria2 engine, with
-  a Tauri + React UI: torrent/magnet support, one-click media capture (yt-dlp
-  + ffmpeg for HLS/DASH), download profiles, collections, and companion
-  browser extensions (installed separately from the Chrome/Firefox stores).
+  DownMan is a fast, low-footprint download manager for Linux, built on the aria2
+  engine with a modern Tauri + React interface. It uses about 200-250 MB of RAM
+  because it relies on the system web view instead of bundling a browser.
 
-  Using a browser's signed-in session for downloads is optional and off until you
-  connect that one browser manually, for example: sudo snap connect
-  downman:read-chrome-secrets. There is one permission per browser (read-firefox-secrets,
-  read-chrome-secrets, read-chromium-secrets, read-brave-secrets, read-edge-secrets,
-  read-vivaldi-secrets, read-opera-secrets), so you can grant only the browser you use
-  for authenticated downloads. Each gives read-only access to that browser's profile
-  folders. Browsers other than Firefox also need: sudo snap connect
-  downman:password-manager-service, so their cookies can be decrypted. DownMan only reads
-  the cookie database of the browser you select, through yt-dlp. Once the Store has
-  approved them, "snap known snap-declaration snap-name=downman" lists the exact paths.
+  **Downloads**
+  - Multi-connection HTTP, HTTPS and FTP downloads (up to 16 connections per
+    server), with Metalink and multi-source mirrors.
+  - BitTorrent and magnet links, with per-file selection and duplicate detection.
+  - Checksum verification (MD5, SHA-1, SHA-256, SHA-512), automatic or on demand.
+  - Queues, schedules, speed limits and pause on metered networks. Schedules keep
+    running while the window is hidden.
+  - Finished files are sorted into Video, Audio, Images, Documents, Archives and Other.
+
+  **Video and audio**
+  - One-click capture from 1,800+ sites through yt-dlp, with a quality picker,
+    subtitles, SponsorBlock and clip ranges. HLS and DASH streams are merged to MP4
+    with ffmpeg.
+  - Inspect whole playlists and channels, choose what you want, and follow channels
+    into a review inbox.
+  - Reusable download profiles for quality, codecs, audio, output and network settings.
+  - DRM-protected video is not supported.
+
+  **Browser integration**
+  - Chrome, Chromium-based and Firefox extensions (included with the app) hand
+    downloads to DownMan, including files behind redirects and media a page is playing.
+  - Pairing is explicit. The extension talks to DownMan only on 127.0.0.1, with a
+    token you approve once per browser.
+
+  **Privacy and permissions**
+  - DownMan collects no analytics or telemetry. It contacts GitHub only to refresh
+    yt-dlp and a public BitTorrent tracker list, and to tell you when a new release
+    exists. It never installs an app update by itself.
+  - Optional features need one-time permissions, granted with snap connect. Using a
+    browser's signed-in session for downloads needs one read-only permission per
+    browser, so you grant only the one you use, for example:
+    sudo snap connect downman:read-firefox-secrets
+    Chromium-based browsers also need: sudo snap connect downman:password-manager-service
+    DownMan reads only the cookie database of the browser you select.
+  - Other optional permissions: shutdown (suspend or power off when downloads finish),
+    removable-media (save to USB drives) and network-manager-observe (pause on metered
+    connections).
+
+  Free and open source (MIT). Source, documentation and issue tracker:
+  https://github.com/rai-himanshu07/DownMan
 website: https://github.com/rai-himanshu07/DownMan
 source-code: https://github.com/rai-himanshu07/DownMan
 issues: https://github.com/rai-himanshu07/DownMan/issues
