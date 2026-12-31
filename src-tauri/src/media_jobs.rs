@@ -200,6 +200,7 @@ pub(crate) fn build_site_download_command(spec: SiteCommandSpec<'_>) -> Command 
     }
     command.process_group(0);
     command
+        .arg("--")
         .arg(spec.url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

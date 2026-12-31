@@ -49,7 +49,6 @@ mod url_utils;
 
 use aria2::{ARIA2, Aria2, Snapshot};
 use autostart::{autostart_enabled, autostart_file, repair_autostart_entry, set_autostart};
-use mime_defaults::{default_handlers_active, set_default_handlers};
 #[cfg(test)]
 use autostart::{autostart_entry, desktop_exec_arg, repair_autostart_entry_at};
 use browser_bridge::{
@@ -86,8 +85,8 @@ use completion_watcher::WatcherRuntime;
 use download_categories::{category_auto_capture_additions, default_categories};
 use download_categories::{category_of, get_categories, load_categories, set_categories};
 use download_files::{
-    clear_download_cache, delete_task_files, is_gone, move_file, no_organize,
-    rename_file, retry_filename,
+    clear_download_cache, delete_task_files, is_gone, move_file, no_organize, rename_file,
+    retry_filename,
 };
 #[cfg(test)]
 use download_meta::DlMeta;
@@ -135,6 +134,7 @@ use media_routing::{
     MediaCandidate, MediaDownloadOptions, decide_media_route, media_candidates,
     retryable_media_transport_error, unwrap_media_url,
 };
+use mime_defaults::{default_handlers_active, set_default_handlers};
 use network_policy::{metered_now, set_metered_pause, start_metered_watch};
 use once_cell::sync::OnceCell;
 use pending::{pending, remove_pending, take_pending, update_pending};
@@ -484,7 +484,6 @@ fn report_launch_add_error(error: &str) {
     }
 }
 
-
 /// Scan launch args for the first recognized one(s) and hand each to
 /// `handle_launch_arg`, focusing the main window if anything was found — so "Open with
 /// DownMan" always brings the app forward, not just adds the download silently.
@@ -783,7 +782,7 @@ fn fetch_formats(
     if let Some(c) = cookies.filter(|c| !c.is_empty() && c != "none") {
         cmd.arg("--cookies-from-browser").arg(c);
     }
-    cmd.arg(&url);
+    cmd.arg("--").arg(&url);
     let out = cmd.output().map_err(|e| format!("yt-dlp: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);

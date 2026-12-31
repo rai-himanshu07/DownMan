@@ -480,6 +480,7 @@ pub fn extract_flat_page(
         command.arg("--cookies-from-browser").arg(browser);
     }
     command
+        .arg("--")
         .arg(source)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

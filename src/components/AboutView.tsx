@@ -22,10 +22,12 @@ export default function AboutView() {
   const [checkingApp, setCheckingApp] = useState(false);
   const [appUpdate, setAppUpdate] = useState<{ current: string; latest: string; available: boolean; url: string } | null>(null);
   const [appUpdateMessage, setAppUpdateMessage] = useState("");
+  const [isSnap, setIsSnap] = useState(false);
 
   useEffect(() => {
     getVersion().then(setAppVersion).catch(() => setAppVersion("unknown"));
     Promise.all([api.info(), api.bridgeInfo()]).then(([info, bridge]) => {
+      setIsSnap(info.isSnap);
       setDiag({
         dir: info.dir,
         bridgeRunning: bridge.running,
@@ -116,12 +118,16 @@ export default function AboutView() {
 
       <div className="card p-5 space-y-3">
         <h3 className="font-semibold">App updates</h3>
-        <p className="text-sm text-slate-500">DownMan checks GitHub Releases at most once a day and only notifies you. Installation stays under your control.</p>
-        {appUpdateMessage && <div className={`text-xs ${appUpdate?.available ? "text-aurora-300" : "text-slate-500"}`}>{appUpdateMessage}</div>}
-        <div className="flex gap-2">
-          <button className="btn-ghost text-xs" disabled={checkingApp} onClick={checkAppUpdate}>{checkingApp ? "Checking…" : "Check for updates"}</button>
-          {appUpdate?.available && <button className="btn-primary text-xs" onClick={() => api.openUrl(appUpdate.url).catch(() => {})}>Open release</button>}
-        </div>
+        {isSnap ? (
+          <p className="text-sm text-slate-500">The Snap Store keeps this install up to date.</p>
+        ) : (<>
+          <p className="text-sm text-slate-500">DownMan checks GitHub Releases at most once a day and only notifies you. Installation stays under your control.</p>
+          {appUpdateMessage && <div className={`text-xs ${appUpdate?.available ? "text-aurora-300" : "text-slate-500"}`}>{appUpdateMessage}</div>}
+          <div className="flex gap-2">
+            <button className="btn-ghost text-xs" disabled={checkingApp} onClick={checkAppUpdate}>{checkingApp ? "Checking…" : "Check for updates"}</button>
+            {appUpdate?.available && <button className="btn-primary text-xs" onClick={() => api.openUrl(appUpdate.url).catch(() => {})}>Open release</button>}
+          </div>
+        </>)}
       </div>
 
       <div className="card p-5 space-y-3">

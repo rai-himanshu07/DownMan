@@ -192,7 +192,9 @@ fn move_path(source: &Path, new_dir: &Path) -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(new_dir)
         .map_err(|error| format!("could not create the folder: {error}"))?;
-    let already_there = source.parent().and_then(|parent| parent.canonicalize().ok())
+    let already_there = source
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
         == new_dir.canonicalize().ok();
     if already_there {
         return Ok(source.to_path_buf());
@@ -240,7 +242,9 @@ fn record_new_path(gid: &str, new_path: String) {
 #[tauri::command]
 pub(crate) fn rename_file(gid: String, new_name: String) -> Result<String, String> {
     let old = history_path(&gid).ok_or("not found")?;
-    let new_path = rename_path(Path::new(&old), &new_name)?.display().to_string();
+    let new_path = rename_path(Path::new(&old), &new_name)?
+        .display()
+        .to_string();
     record_new_path(&gid, new_path.clone());
     Ok(new_path)
 }

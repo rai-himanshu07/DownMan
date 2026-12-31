@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    io::Write,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -232,9 +233,22 @@ fn history_file() -> std::path::PathBuf {
 pub(crate) fn save_history() {
     if let Ok(records) = history().lock()
         && let Ok(serialized) = serde_json::to_string(&*records)
+        && let Err(error) = write_atomic(&history_file(), serialized.as_bytes())
     {
-        let _ = std::fs::write(history_file(), serialized);
+        eprintln!("DownMan history: {error}");
     }
+}
+
+/// Replace `path` in one step, so a crash or full disk cannot leave half a file.
+fn write_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    let written = std::fs::File::create(&temporary)
+        .and_then(|mut file| file.write_all(contents).and_then(|()| file.sync_all()))
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
 }
 
 pub(crate) fn load_history() {
@@ -291,7 +305,6 @@ pub(crate) fn update_history<F: FnOnce(&mut Value)>(gid: &str, update: F) {
     }
     save_history();
 }
-
 
 pub(crate) fn remove_from_history(gid: &str) -> Option<String> {
     let mut path = None;
@@ -410,4 +423,24 @@ pub(crate) fn export_history(path: String, format: String) -> Result<(), String>
         serde_json::to_string_pretty(&Value::Array(records)).map_err(|error| error.to_string())?
     };
     std::fs::write(path, content).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_the_file_and_leaves_no_temporary() {
+        let directory = std::env::temp_dir().join(format!("downman-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("history.json");
+        std::fs::write(&file, "old").unwrap();
+
+        write_atomic(&file, b"new").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        assert!(write_atomic(&directory.join("missing/history.json"), b"x").is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

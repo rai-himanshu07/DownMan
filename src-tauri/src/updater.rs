@@ -63,6 +63,9 @@ pub(crate) fn resolve_ytdlp(resource_dir: Option<&Path>) -> String {
             }
         }
     }
+    // Development tree only: in a release build a relative path would run whatever
+    // sits in the directory DownMan happened to be started from.
+    #[cfg(debug_assertions)]
     for candidate in ["src-tauri/binaries/yt-dlp", "binaries/yt-dlp"] {
         if Path::new(candidate).exists() {
             return candidate.to_string();
@@ -357,6 +360,10 @@ pub(crate) async fn app_update_check() -> Result<AppUpdateStatus, String> {
 }
 
 pub(crate) fn start_app_update_check(notify: fn(&str, &str)) {
+    // The Snap Store updates snap installs; a GitHub release is no use to them.
+    if std::env::var_os("SNAP").is_some() {
+        return;
+    }
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(10));
         let now = now_secs();
