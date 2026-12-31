@@ -7,6 +7,12 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ## [Unreleased]
 
+### Security
+
+- Update the bundled SQLite from 3.50.2 to 3.55.0 (`rusqlite` 0.37 to 0.44) to fix
+  CVE-2026-119375 (RUSTSEC-2026-0459). The state database schema is unchanged. Building from
+  source now needs Rust 1.89 or newer.
+
 ## [1.5.1] — 2026-12-31
 
 ### Security
