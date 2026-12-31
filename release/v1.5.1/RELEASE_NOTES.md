@@ -17,7 +17,7 @@ one browser, and protection against losing files.
 
 ## Security
 
-Dependency updates for published advisories, and small hardening. Note that aria2 keeps passwords
+Dependency updates for published advisories, including the bundled SQLite, and small hardening. Note that aria2 keeps passwords
 and cookies of unfinished downloads in its session file in plain text; see
 [SECURITY.md](../../SECURITY.md).
 
