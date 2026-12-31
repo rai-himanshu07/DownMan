@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     sync::{
         Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -21,6 +21,40 @@ static BRIDGE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static LAST_BRIDGE_PING: AtomicU64 = AtomicU64::new(0);
 static BRIDGE_PAIRING_UNTIL: AtomicU64 = AtomicU64::new(0);
 static BRIDGE_TOKEN: OnceCell<Mutex<String>> = OnceCell::new();
+static BRIDGE_LISTENING: AtomicBool = AtomicBool::new(false);
+/// Browser that used the current pairing window; empty until one does.
+static PAIRED_BROWSER: Mutex<&str> = Mutex::new("");
+
+fn set_paired_browser(name: &'static str) {
+    if let Ok(mut paired) = PAIRED_BROWSER.lock() {
+        *paired = name;
+    }
+}
+
+/// A display name for the browser that paired. Informational only: any local
+/// client can send these headers.
+fn browser_name(origin: &str, user_agent: &str) -> &'static str {
+    if origin.starts_with("moz-extension://") || user_agent.contains("Firefox/") {
+        "Firefox"
+    } else if user_agent.contains("Edg/") {
+        "Edge"
+    } else if user_agent.contains("OPR/") {
+        "Opera"
+    } else if origin.starts_with("chrome-extension://") {
+        "Chrome or Chromium"
+    } else {
+        "A browser"
+    }
+}
+
+fn request_header<'a>(request: &'a tiny_http::Request, name: &'static str) -> &'a str {
+    request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv(name))
+        .map(|header| header.value.as_str())
+        .unwrap_or("")
+}
 
 pub(crate) struct BridgeReply {
     body: String,
@@ -274,6 +308,10 @@ fn handle_bridge_request(
             return;
         }
         LAST_BRIDGE_PING.store(now, Ordering::Relaxed);
+        set_paired_browser(browser_name(
+            request_header(&request, "Origin"),
+            request_header(&request, "User-Agent"),
+        ));
         let _ = request.respond(
             tiny_http::Response::from_string(
                 json!({
@@ -356,8 +394,12 @@ pub(crate) fn start_bridge(get_handler: GetHandler, post_handler: PostHandler) {
     std::thread::spawn(move || {
         let server = match tiny_http::Server::http("127.0.0.1:6802") {
             Ok(server) => server,
-            Err(_) => return,
+            Err(error) => {
+                eprintln!("DownMan browser bridge: port 6802 is unavailable: {error}");
+                return;
+            }
         };
+        BRIDGE_LISTENING.store(true, Ordering::Release);
         for request in server.incoming_requests() {
             if BRIDGE_WORKERS.fetch_add(1, Ordering::Relaxed) >= MAX_BRIDGE_WORKERS {
                 BRIDGE_WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -382,18 +424,20 @@ pub(crate) fn bridge_info() -> Value {
     json!({
         "port": 6802,
         "url": "http://127.0.0.1:6802",
-        "running": true,
+        "running": BRIDGE_LISTENING.load(Ordering::Acquire),
         "authRequired": true,
         "protocolVersion": BRIDGE_PROTOCOL_VERSION,
         "pairingUntilMs": if pairing_is_open(now, pairing_until) { pairing_until } else { 0 },
         "extensionFolder": "extensions",
         "lastPingMs": LAST_BRIDGE_PING.load(Ordering::Relaxed),
+        "pairedBrowser": PAIRED_BROWSER.lock().map(|name| *name).unwrap_or(""),
     })
 }
 
 #[tauri::command]
 pub(crate) fn bridge_pairing_begin() -> Value {
     let until = now_ms() + BRIDGE_PAIRING_WINDOW_MS;
+    set_paired_browser("");
     BRIDGE_PAIRING_UNTIL.store(until, Ordering::Release);
     json!({
         "pairingUntilMs": until,
@@ -417,5 +461,55 @@ pub(crate) fn bridge_token_rotate() -> Result<Value, String> {
     *cached = token;
     BRIDGE_PAIRING_UNTIL.store(0, Ordering::Release);
     LAST_BRIDGE_PING.store(0, Ordering::Relaxed);
+    set_paired_browser("");
     Ok(json!({ "rotated": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpStream;
+
+    fn pair_request(origin: &str, user_agent: &str) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        write!(
+            client,
+            "POST /pair HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nUser-Agent: {user_agent}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        handle_bridge_request(
+            server.recv().unwrap(),
+            |_| None,
+            |_, _| BridgeReply::plain(""),
+        );
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn one_pairing_window_admits_one_browser_and_reports_it() {
+        bridge_pairing_begin();
+        assert_eq!(bridge_info()["pairedBrowser"], "");
+
+        let rejected = pair_request("https://example.com", "Firefox/140.0");
+        assert!(rejected.starts_with("HTTP/1.1 403"), "{rejected}");
+
+        let first = pair_request("moz-extension://abc", "Mozilla/5.0 Firefox/140.0");
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        assert_eq!(bridge_info()["pairedBrowser"], "Firefox");
+        assert_eq!(bridge_info()["pairingUntilMs"], 0);
+
+        let second = pair_request("chrome-extension://abc", "Mozilla/5.0 Chrome/140.0");
+        assert!(second.starts_with("HTTP/1.1 403"), "{second}");
+        assert_eq!(bridge_info()["pairedBrowser"], "Firefox");
+
+        bridge_pairing_begin();
+        assert_eq!(bridge_info()["pairedBrowser"], "");
+        let again = pair_request("chrome-extension://abc", "Mozilla/5.0 Chrome/140.0");
+        assert!(again.starts_with("HTTP/1.1 200"), "{again}");
+        assert_eq!(bridge_info()["pairedBrowser"], "Chrome or Chromium");
+    }
 }

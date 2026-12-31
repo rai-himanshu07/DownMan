@@ -91,6 +91,8 @@ export default function SettingsView() {
   const [remoteUrl, setRemoteUrl] = useState("");
   const [bridgeStatus, setBridgeStatus] = useState<{ running: boolean; lastPingMs: number; url: string; protocolVersion: number; pairingUntilMs: number } | null>(null);
   const [bridgeMessage, setBridgeMessage] = useState("");
+  const [pairedBrowser, setPairedBrowser] = useState("");
+  const [clock, setClock] = useState(Date.now());
   const [extPaths, setExtPaths] = useState<{ dir: string; dirExists: boolean; crx: string; crxExists: boolean; xpi: string; xpiExists: boolean; xpiSigned: boolean } | null>(null);
   const [showImport, setShowImport] = useState(false);
 
@@ -162,6 +164,27 @@ export default function SettingsView() {
     api.bridgeInfo().then((b) => setBridgeStatus({ running: b.running, lastPingMs: b.lastPingMs, url: b.url, protocolVersion: b.protocolVersion, pairingUntilMs: b.pairingUntilMs })).catch(() => {});
     api.extensionPaths().then(setExtPaths).catch(() => {});
   }, [accent]);
+
+  // While a pairing window is open, watch for the browser that uses it.
+  const pairingUntilMs = bridgeStatus?.pairingUntilMs ?? 0;
+  useEffect(() => {
+    if (!pairingUntilMs) return;
+    let active = true;
+    setClock(Date.now());
+    const timer = setInterval(() => {
+      api.bridgeInfo().then((b) => {
+        if (!active) return;
+        setClock(Date.now());
+        if (b.pairingUntilMs) return;
+        setPairedBrowser(b.pairedBrowser);
+        setBridgeMessage(b.pairedBrowser
+          ? `${b.pairedBrowser} paired ✓ To add another browser, click "Pair another browser".`
+          : "Pairing closed before any browser paired.");
+        setBridgeStatus((status) => status ? { ...status, lastPingMs: b.lastPingMs, pairingUntilMs: 0 } : status);
+      }).catch(() => {});
+    }, 1000);
+    return () => { active = false; clearInterval(timer); };
+  }, [pairingUntilMs]);
 
   useEffect(() => {
     api.getRules().then((r) => {
@@ -764,7 +787,7 @@ export default function SettingsView() {
         <p className="text-sm text-slate-500">The bridge lets your browser extension send downloads directly to DownMan. It listens on a local HTTP port — no external traffic.</p>
         <div className="flex items-center gap-3">
           <div className={`w-2 h-2 rounded-full ${bridgeStatus?.running ? "bg-lime-400" : "bg-rose-500"}`} />
-          <span className="text-sm text-slate-300">{bridgeStatus?.running ? "Bridge running" : "Bridge offline"}</span>
+          <span className="text-sm text-slate-300">{bridgeStatus?.running ? "Bridge running" : "Bridge offline: port 6802 is unavailable"}</span>
           <span className="ml-auto text-xs font-mono text-slate-500">{bridgeStatus?.url || "http://127.0.0.1:6802"}</span>
         </div>
         {bridgeStatus && (
@@ -781,10 +804,13 @@ export default function SettingsView() {
               try {
                 const result = await api.bridgePairingBegin();
                 setBridgeStatus((status) => status ? { ...status, pairingUntilMs: result.pairingUntilMs } : status);
-                setBridgeMessage("Pairing is open for 60 seconds. Open the extension and click Pair with DownMan.");
+                setBridgeMessage("Open the extension and click Pair with DownMan.");
               } catch (error) { setBridgeMessage(String(error)); }
-            }}>Allow extension pairing</button>
-            {bridgeStatus && bridgeStatus.pairingUntilMs > Date.now() && (
+            }}>{pairedBrowser ? "Pair another browser" : "Allow extension pairing"}</button>
+            {pairingUntilMs > clock && (
+              <span className="text-xs text-slate-500">{Math.ceil((pairingUntilMs - clock) / 1000)}s left</span>
+            )}
+            {pairingUntilMs > 0 && (
               <button className="btn-ghost !py-1.5 text-xs" onClick={async () => {
                 await api.bridgePairingCancel().catch(() => {});
                 setBridgeStatus((status) => status ? { ...status, pairingUntilMs: 0 } : status);
@@ -795,6 +821,7 @@ export default function SettingsView() {
               try {
                 await api.bridgeTokenRotate();
                 setBridgeStatus((status) => status ? { ...status, lastPingMs: 0, pairingUntilMs: 0 } : status);
+                setPairedBrowser("");
                 setBridgeMessage("Paired extensions were disconnected. Open pairing again to reconnect them.");
               } catch (error) { setBridgeMessage(String(error)); }
             }}>Reset paired extensions</button>

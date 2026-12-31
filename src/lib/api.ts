@@ -540,7 +540,7 @@ export const api = {
   setDlMeta: (gid: string, opts: { checksum?: string; oncomplete_action?: string; oncomplete_cmd?: string }) =>
     invoke("set_dl_meta", { gid, checksum: opts.checksum, onCompleteAction: opts.oncomplete_action, onCompleteCmd: opts.oncomplete_cmd }),
   getDlMeta: (gid: string) => invoke<{ checksum: string; verify: string; oncomplete_action: string; oncomplete_cmd: string }>("get_dl_meta", { gid }),
-  bridgeInfo: () => invoke<{ port: number; url: string; running: boolean; authRequired: boolean; protocolVersion: number; pairingUntilMs: number; extensionFolder: string; lastPingMs: number }>("bridge_info"),
+  bridgeInfo: () => invoke<{ port: number; url: string; running: boolean; authRequired: boolean; protocolVersion: number; pairingUntilMs: number; pairedBrowser: string; extensionFolder: string; lastPingMs: number }>("bridge_info"),
   bridgePairingBegin: () => invoke<{ pairingUntilMs: number; protocolVersion: number }>("bridge_pairing_begin"),
   bridgePairingCancel: () => invoke("bridge_pairing_cancel"),
   bridgeTokenRotate: () => invoke<{ rotated: boolean }>("bridge_token_rotate"),
