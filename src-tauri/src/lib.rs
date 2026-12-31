@@ -401,42 +401,13 @@ fn focus_main() {
     if let Some(app) = APP.get()
         && let Some(w) = app.get_webview_window("main")
     {
-        let was_hidden = !w.is_visible().unwrap_or(true);
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
         // GNOME/Wayland blocks programmatic focus-stealing, so also flag the
         // taskbar entry to demand attention when the window can't be raised.
         let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
-        // Showing a previously-hidden window leaves its title-bar buttons inert
-        // on GNOME/Wayland until the surface is reconfigured — re-arm them.
-        if was_hidden {
-            rearm_window_controls();
-        }
     }
-}
-
-/// Work around a GNOME/Wayland client-side-decoration quirk: a window that was
-/// hidden and re-shown won't receive min/max/close button clicks until its surface
-/// is reconfigured. Nudge the size by a couple pixels (once the show has been
-/// realized) to re-register the decoration input regions.
-fn rearm_window_controls() {
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(80));
-        let Some(app) = APP.get() else { return };
-        let Some(w) = app.get_webview_window("main") else {
-            return;
-        };
-        if !w.is_visible().unwrap_or(false) || w.is_maximized().unwrap_or(false) {
-            return;
-        }
-        if let Ok(sz) = w.inner_size() {
-            let nudged = tauri::PhysicalSize::new(sz.width.saturating_sub(2).max(1), sz.height);
-            let _ = w.set_size(nudged);
-            std::thread::sleep(Duration::from_millis(40));
-            let _ = w.set_size(sz);
-        }
-    });
 }
 
 /// A magnet: URI, http(s) URL, or local .torrent/.metalink/.meta4 file path — what the OS
@@ -4680,8 +4651,7 @@ pub fn run() {
             // autostart entry — which launches us with `--hidden` — never flashes the UI
             // at login: hiding an already-visible window during setup is unreliable on
             // GNOME/Wayland and would let it appear briefly first. A manual launch shows
-            // the window here; showing it also re-arms the title-bar min/max/close
-            // buttons, which stay inert on GNOME/Wayland until the surface is reconfigured.
+            // the window here.
             let desktop_autostart_id = std::env::var_os("DESKTOP_AUTOSTART_ID");
             let launched_desktop_file = std::env::var_os("GIO_LAUNCHED_DESKTOP_FILE");
             let configured_autostart_file = autostart_file().ok();
@@ -4694,7 +4664,6 @@ pub fn run() {
             if !start_hidden && let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();
                 let _ = w.set_focus();
-                rearm_window_controls();
                 // GNOME sometimes re-places a window itself right as it's mapped,
                 // which can undo the pre-show positioning above — reassert it shortly
                 // after show() too.
