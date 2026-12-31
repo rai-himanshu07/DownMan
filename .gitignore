@@ -40,7 +40,6 @@ src-tauri/binaries/downman-ytdlp-x86_64-unknown-linux-gnu
 # but local build state/output stays untracked.
 snap/*
 !snap/snapcraft.yaml
-scripts/prepare_snap_source.sh
 scripts/snap_connect.sh
 scripts/snap_reinstall.sh
 *.snap
