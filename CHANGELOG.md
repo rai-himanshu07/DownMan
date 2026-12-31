@@ -7,6 +7,18 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ## [Unreleased]
 
+## [1.5.1] — not yet released
+
+### Security
+
+- Update `tiny_http`, `rustls`, `h2`, `url`, `serde_json`, `zbus`, `cookie` and other dependencies
+  with published advisories.
+- Pass `--` before URLs given to yt-dlp, and only look for yt-dlp in a relative `binaries/` folder
+  in debug builds.
+- The extension ignores script-generated clicks on its page button.
+- Document that aria2's session file holds passwords and cookies of unfinished downloads in plain
+  text, and that the optional remote web UI listens on the whole network over plain HTTP.
+
 ### Added
 
 - Publish DownMan on the Snap Store (`sudo snap install downman`, 1.5.0 in `latest/stable`).
@@ -15,6 +27,16 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ### Fixed
 
+- Window minimise, maximise and close buttons work on native Wayland (including the Snap) on first
+  open and after reopening (Tauri 2.12.7).
+- The extension's close button stays closed on embedded videos instead of reappearing at once, and
+  is large enough that a near miss no longer starts a download.
+- Settings shows which browser paired and offers to pair another; the bridge is no longer reported
+  as running when its port could not be opened.
+- Rename and Move no longer overwrite an existing file, and report failures.
+- A crash while saving no longer risks truncating the download history.
+- Snap installs are no longer told to update from GitHub, and the extension folder shown in
+  Settings survives snap updates.
 - Restore importing of files the browser finished downloading itself (`blob:` downloads, and
   authenticated downloads left in the browser while takeover is off). 1.5.0 checked them against
   DownMan's own save folder (`~/Downloads/DownMan`) instead of the user's Downloads folder, so every

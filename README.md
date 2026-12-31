@@ -146,12 +146,12 @@ The app writes downloads to `~/Downloads/DownMan/` and keeps app-owned state und
 npm run app:build -- --bundles deb appimage   # → src-tauri/target/release/bundle/{deb,appimage}/
 
 # .deb — pulls in aria2 + ffmpeg automatically:
-sudo apt install ./src-tauri/target/release/bundle/deb/downman_1.5.0_amd64.deb
+sudo apt install ./src-tauri/target/release/bundle/deb/downman_1.5.1_amd64.deb
 
 # AppImage — portable, but install its runtime tools yourself first:
 sudo apt install aria2 ffmpeg libfuse2t64   # libfuse2 on releases older than Ubuntu 24.04
-chmod +x ./src-tauri/target/release/bundle/appimage/downman_1.5.0_amd64.AppImage
-./src-tauri/target/release/bundle/appimage/downman_1.5.0_amd64.AppImage
+chmod +x ./src-tauri/target/release/bundle/appimage/downman_1.5.1_amd64.AppImage
+./src-tauri/target/release/bundle/appimage/downman_1.5.1_amd64.AppImage
 ```
 
 > **AppImage note:** the AppImage bundles the app + the WebKit/GTK runtime, but **not** `aria2`/`ffmpeg`
@@ -176,10 +176,12 @@ browser package under `/usr/lib/downman/extensions/`.
 - Installed from the `.deb`: open `/usr/lib/downman/extensions/DownMan-signed.xpi` in Firefox.
 - Installed from the Snap: the same files are under `/snap/downman/current/usr/lib/downman/extensions/`
   (copy `DownMan-signed.xpi` to your home folder first if your browser cannot open files under `/snap`).
-- Otherwise: download `downman-1.5.0-firefox.xpi` from the
+- Otherwise: download `downman-1.5.1-firefox.xpi` from the
   [latest release](https://github.com/rai-himanshu07/DownMan/releases/latest) and open it in Firefox.
 
-Confirm the installation prompt. Do **not** use `DownMan.xpi` — it is unsigned and Firefox will
+Confirm the installation prompt. The add-on does not update itself: after upgrading DownMan, open the
+new signed `.xpi` the same way (in Chromium, reload the extension on `chrome://extensions`).
+Do **not** use `DownMan.xpi` — it is unsigned and Firefox will
 refuse it outside developer mode.
 
 **Chromium** (Chrome/Brave/Edge) — there is no Web Store listing, so open `chrome://extensions` and
@@ -187,7 +189,7 @@ enable *Developer mode* first:
 
 - Installed from the `.deb`: choose *Load unpacked* and select `/usr/lib/downman/extensions/`.
 - Installed from the Snap: choose *Load unpacked* and select `/snap/downman/current/usr/lib/downman/extensions/`.
-- Otherwise: download `downman-1.5.0-chrome.zip` from the
+- Otherwise: download `downman-1.5.1-chrome.zip` from the
   [latest release](https://github.com/rai-himanshu07/DownMan/releases/latest) and either drag the
   ZIP onto the `chrome://extensions` page, or extract it and *Load unpacked* the extracted folder.
 
@@ -283,8 +285,8 @@ site you access, the copyright and licensing of any content you download, and th
 jurisdiction. DownMan does not circumvent DRM.
 
 The tools DownMan runs as separate processes — **aria2** (GPL‑2.0‑or‑later), **FFmpeg** (LGPL/GPL),
-**yt‑dlp** (Unlicense) — are not bundled. Attribution for the libraries compiled into DownMan's binaries
-is in [`THIRD-PARTY-LICENSES.md`](THIRD-PARTY-LICENSES.md).
+**yt‑dlp** (Unlicense) — are not bundled in the `.deb` or AppImage; the Snap includes aria2, FFmpeg and
+Node.js. Attribution for these and for the libraries compiled into DownMan's binaries is in [`THIRD-PARTY-LICENSES.md`](THIRD-PARTY-LICENSES.md).
 
 ## Credits
 

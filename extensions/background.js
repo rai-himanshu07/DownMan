@@ -9,7 +9,7 @@ const MediaResolver = globalThis.DownManMediaResolver;
 
 const DEFAULT_ENDPOINT = "http://127.0.0.1:6802";
 const WORKER_STARTED_AT = Date.now();
-const DM_BUILD = "1.2.0";
+const DM_BUILD = "1.5.1";
 // Verbose resolver diagnostics for the service-worker console. Off for releases.
 const DM_DEBUG = false;
 const NEW_DOWNLOAD_GRACE_MS = 60 * 1000;

@@ -1,6 +1,6 @@
 [package]
 name = "downman"
-version = "1.5.0"
+version = "1.5.1"
 description = "DownMan — a modern aria2-powered download manager"
 authors = ["Himanshu Rai"]
 license = "MIT"

@@ -542,7 +542,7 @@ function onClick() {
     return;
   }
   if (DM_DEBUG) console.log("[DownMan] media-intent", JSON.stringify({
-    build: "1.2.0",
+    build: chrome.runtime.getManifest().version,
     context: intent.contextKind,
     element: intent.element,
     currentSrc: intent.currentSrc,

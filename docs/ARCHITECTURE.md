@@ -165,8 +165,9 @@ See [ADR-0014](adr/0014-sqlite-policy-state.md) for the persistence and snapshot
 replay and browser-fallback boundary.
 
 ### Completion & organization
-When a task reaches `complete`, the store calls `organize(gid)` once. Rust reads the file path via
-`aria2.tellStatus`, then moves it into a category subfolder (rename, with copy fallback across mounts).
+When a task reaches `complete`, the completion watcher moves its file into a category subfolder under a
+name that is not taken (rename, with copy fallback across mounts). Rename and Move from the UI never
+replace an existing file.
 Completed extracted media is added to the media archive only after its final output path is known.
 
 ## Per-media downloads
@@ -285,8 +286,12 @@ subscriptions/Review Inbox; bounded media search; browser rules; settings and di
 - RPC and bridge bind to loopback only; aria2 secret token is required on every RPC call.
 - Bridge is loopback-bound, **origin-gated**, and capability-authenticated. Requests carrying a
     web-page `Origin` (`http(s)://…` or `null`) are refused with `403`; operational routes also require
-    the paired extension's 48-character token. Pairing is a one-shot, 60-second user-approved window.
-- aria2's RPC secret and per-job HTTP passwords are never persisted. Profiles and job policy may
+    the paired extension's 48-character token. Pairing is a one-shot, 60-second user-approved window;
+    Settings shows which browser used it.
+- aria2's session file (`.downman-session`) stores each unfinished task's options **in plain text**,
+    including HTTP passwords and `Cookie`/custom headers, so those downloads can resume after a
+    restart. It relies on the `0700` state directory to keep other users out.
+- DownMan's own databases never store aria2's RPC secret or per-job HTTP passwords. Profiles and job policy may
     persist user-supplied proxy/header configuration, so diagnostics must not print those values.
 - Presentation preferences remain in `localStorage`; backend-owned workflows and schedules use
     SQLite so they continue without the WebView.

@@ -1,12 +1,24 @@
 # Third-Party Licenses
 
-DownMan is distributed as source and as prebuilt binaries (`.deb`, AppImage). Those
+DownMan is distributed as source and as prebuilt packages (`.deb`, AppImage, Snap). Its
 binaries statically include the Rust crates and JavaScript libraries listed below, all
 under permissive licenses. This file is provided for attribution; it is generated from
 `cargo metadata` + `package.json`.
 
 The engines DownMan *invokes as separate processes* — **aria2** (GPL-2.0-or-later),
-**FFmpeg** (LGPL/GPL) and **yt-dlp** (Unlicense) — are **not** bundled (see `LICENSE`).
+**FFmpeg** (LGPL/GPL) and **yt-dlp** (Unlicense) — are **not** bundled in the `.deb` or
+AppImage (see `LICENSE`).
+
+The **Snap does bundle** them and other programs, each under its own license:
+
+- **aria2** (GPL-2.0-or-later), **FFmpeg** (LGPL/GPL), **p7zip** (LGPL), **unzip** (Info-ZIP),
+  **xdg-utils** (MIT), **BLAS/LAPACK** (BSD), with their library dependencies — unmodified binary
+  packages from the Ubuntu 24.04 archive; source is available from that archive
+  (<https://packages.ubuntu.com/noble/>), and license texts ship in the snap under
+  `usr/share/doc/*/copyright`.
+- **Node.js** 22 (MIT, with bundled third-party licenses) — the official binary from
+  <https://nodejs.org/dist/>, used to run yt-dlp's challenge solver.
+
 AppImage builds additionally bundle **WebKitGTK/GTK** (LGPL-2.1+); the LGPL permits
 replacing those libraries in the AppImage, and their source is available from the GNOME
 project and your distribution.

@@ -26,7 +26,8 @@ a release and credit you in the advisory unless you prefer to remain anonymous.
 
 ## Security model
 
-DownMan runs entirely on the local machine and opens only **loopback‑bound** surfaces:
+DownMan runs entirely on the local machine. Its surfaces are **loopback‑bound**, except the optional remote
+web UI:
 
 - **Browser bridge** — `http://127.0.0.1:6802`, used by the companion extension to hand off
   downloads. It is **origin-gated and capability-authenticated**: requests carrying a web-page
@@ -41,13 +42,18 @@ DownMan runs entirely on the local machine and opens only **loopback‑bound** s
   is canceled only after the native response and initial payload validate. See
   [ADR-0016](docs/adr/0016-ephemeral-authenticated-browser-takeover.md).
 - **aria2 JSON‑RPC** — `127.0.0.1:6810`, protected by a random per‑session secret token.
-- **Remote web UI** — **off by default**; when enabled it is token‑protected and intended
-  for trusted LAN use only.
+- **Remote web UI** — **off by default**; when enabled it listens on **all network interfaces**
+  (port 6803) over **plain HTTP**, with its token in the URL. Enable it only on a network you trust.
 
 The app also launches **aria2**, **yt‑dlp**, and **FFmpeg** as subprocesses and keeps
 **yt‑dlp** current by downloading official releases (checksum‑verified).
 App-owned workflow state is kept under `~/.local/share/DownMan` with a private state directory;
 the SQLite database and bridge token are readable only by the current user.
+
+To resume downloads after a restart, aria2's session file in that directory holds the options of
+unfinished tasks **in plain text**, including any HTTP password, `Cookie` or custom header you
+supplied for them. The directory keeps other users out, but not programs running as you, and copies
+or backups of it carry those values. (Authenticated browser takeover, above, does not use this file.)
 
 ### In scope
 
