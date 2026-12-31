@@ -4290,6 +4290,22 @@ fn remote_info() -> Value {
 
 /// Resolve the bundled extension folder path and the pre-built .zip/.xpi archives.
 /// In dev mode falls back to the workspace `extensions/` folder.
+/// Point a path inside this snap revision (`/snap/downman/4/…`) at `current`
+/// instead. Browsers keep the extension folder's path, and snapd deletes old
+/// revisions after an update.
+fn stable_snap_path(
+    path: std::path::PathBuf,
+    snap: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    if let Some(revision) = snap
+        && let Some(installed) = revision.parent()
+        && let Ok(inside) = path.strip_prefix(revision)
+    {
+        return installed.join("current").join(inside);
+    }
+    path
+}
+
 #[tauri::command]
 fn extension_paths() -> Value {
     let app = match APP.get() {
@@ -4300,11 +4316,15 @@ fn extension_paths() -> Value {
     // the compile-time source tree) so edits are reflected without re-bundling — the
     // copy Tauri stages under target/ during a build goes stale between rebuilds. In
     // release, use the bundled resource copy, falling back to the dev tree.
-    let bundled = app
-        .path()
-        .resource_dir()
-        .unwrap_or_default()
-        .join("extensions");
+    let bundled = stable_snap_path(
+        app.path()
+            .resource_dir()
+            .unwrap_or_default()
+            .join("extensions"),
+        std::env::var_os("SNAP")
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+    );
     let ext_dir = if cfg!(debug_assertions) {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../extensions")
@@ -4914,6 +4934,19 @@ fn build_tray(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snap_extension_path_does_not_name_a_revision() {
+        let snap = std::path::Path::new("/snap/downman/4");
+        let inside = std::path::PathBuf::from("/snap/downman/4/usr/lib/downman/extensions");
+        assert_eq!(
+            stable_snap_path(inside.clone(), Some(snap)),
+            std::path::PathBuf::from("/snap/downman/current/usr/lib/downman/extensions")
+        );
+        assert_eq!(stable_snap_path(inside.clone(), None), inside);
+        let elsewhere = std::path::PathBuf::from("/usr/lib/downman/extensions");
+        assert_eq!(stable_snap_path(elsewhere.clone(), Some(snap)), elsewhere);
+    }
 
     #[test]
     fn category_auto_capture_tracks_additions_without_enabling_all_defaults() {
