@@ -2,9 +2,9 @@ name: downman
 title: DownMan
 summary: Fast download manager - torrents, video capture, browser extensions
 description: |
-  DownMan is a fast, low-footprint download manager for Linux, built on the aria2
-  engine with a modern Tauri + React interface. It uses about 200-250 MB of RAM
-  because it relies on the system web view instead of bundling a browser.
+  DownMan is a fast, lightweight download manager for Linux, built on the aria2
+  engine with a modern Tauri + React interface. It relies on the system web view
+  instead of bundling a browser.
 
   **Downloads**
   - Multi-connection HTTP, HTTPS and FTP downloads (up to 16 connections per

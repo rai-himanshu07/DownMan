@@ -102,7 +102,7 @@ cookies, and Firefox does not. The reasoning, and what each permission can see, 
 ## Highlights
 
 - **aria2 engine** — HTTP/FTP, **torrent**, **magnet**, multi‑connection (16 splits/server).
-- **Custom UI** — Tauri 2 + React; dark/light "aurora" design system, ~200–250 MB RAM (system WebView, no Chromium bundle).
+- **Custom UI** — Tauri 2 + React; dark/light "aurora" design system, lightweight (system WebView, no Chromium bundle).
 - **One-click media downloads** — a Download button appears on the media you point at; a
   frame-scoped candidate ledger correlates blob/MSE network traffic with that player and asks when
   multiple sources are equally plausible. HLS/DASH are merged to `.mp4` via ffmpeg.
@@ -127,6 +127,28 @@ cookies, and Firefox does not. The reasoning, and what each permission can see, 
   for an individual download, overriding the global default.
 - **Light & dark themes** — variable‑driven; toggle in *Settings → Appearance*, with accent presets
   and a compact density.
+
+---
+
+## Resource use
+
+DownMan uses the web view your system provides (WebKitGTK) instead of bundling a browser, which
+keeps the download small. The web view still runs as DownMan's own processes while the app is open,
+so it is counted in the total below.
+
+| Approximate memory (MB)                        | Window open | In the tray |
+| ---------------------------------------------- | ----------: | ----------: |
+| DownMan itself (Rust core and window toolkit)  |         130 |         139 |
+| System web view, running the interface         |         171 |         122 |
+| aria2 download engine                          |           7 |           7 |
+| **Total**                                      |    **~310** |    **~270** |
+| Idle CPU (share of one core)                   |        0.5% |        0.1% |
+
+Measured once with the 1.5.1 native build on Ubuntu 26.04 (Wayland), with an empty profile and no
+downloads; "In the tray" means started hidden, as autostart does. Memory is proportional set size
+(PSS), which splits shared libraries between the programs using them. Expect different figures on
+other systems and with the Snap, and more while downloads run, especially media downloads that use
+yt-dlp and ffmpeg.
 
 ---
 
@@ -204,7 +226,8 @@ For development, `npm run build:ext` writes `extensions/DownMan.zip` and `extens
 
 The extension defaults to the app endpoint `http://127.0.0.1:6802` (configurable in its options page).
 After loading or updating it, open *DownMan → Settings → Browser*, click **Allow extension pairing**,
-then click **Pair with DownMan** in the extension popup within 60 seconds.
+then click **Pair with DownMan** in the extension popup within 60 seconds. Each window pairs one
+browser; Settings names it and offers **Pair another browser** for the next one.
 
 ### Downloads that need you to be signed in
 
@@ -225,18 +248,12 @@ downloads can be replayed; POST downloads always stay with the browser. Details:
 
 ## Known issues
 
-A couple of cosmetic first-launch quirks, mostly on Linux desktops (GNOME/Wayland in particular).
-Both are harmless and clear once the window and tray settle:
+A cosmetic first-launch quirk, mostly on Linux desktops (GNOME/Wayland in particular):
 
 - **Tray label missing on first start.** The system-tray icon may appear without its text/label the
   very first time DownMan launches — DownMan can publish its tray item before the desktop's
   AppIndicator/StatusNotifier host has finished registering it, so the label renders empty. Quitting
   and relaunching DownMan (or restarting the tray/panel) brings the label back.
-
-- **Window controls inactive at first open.** Right after the UI first appears, the title‑bar
-  minimize/maximize/close buttons can be unresponsive — a client‑side‑decoration timing quirk in the
-  GTK/WebKit window shell under some compositors. Double‑click the title bar once (to maximize or
-  restore) and the controls become active.
 
 ---
 

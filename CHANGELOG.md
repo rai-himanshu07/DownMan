@@ -7,7 +7,7 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ## [Unreleased]
 
-## [1.5.1] — not yet released
+## [1.5.1] — 2026-12-31
 
 ### Security
 
