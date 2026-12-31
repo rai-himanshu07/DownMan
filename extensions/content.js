@@ -74,7 +74,9 @@ function rt(msg, cb) {
 }
 
 /* ============================ per-video button ============================ */
-let btn, menu, target = null, hideT = null, menuOpen = false, suppressed = null;
+let btn, menu, target = null, hideT = null, menuOpen = false;
+// Media whose button was closed, and the page address it was closed on.
+const dismissed = new WeakMap();
 let curTitle = ""; // title of the last-rendered format list (sent with the pick)
 // Cache the (slow) yt-dlp format lookups so re-opening the menu is instant.
 const fmtCache = new Map(); // url -> { formats, title, ts }
@@ -306,29 +308,31 @@ function observeMedia(media, trigger) {
 
 function build() {
   if (btn) return;
+  // The parts are siblings with their own padding and click handlers, so the
+  // close column is a full-height target and a near miss cannot start a download.
   btn = el(
     "div",
-    "display:none;align-items:center;gap:6px;position:fixed;z-index:" + Z +
-      ";background:linear-gradient(135deg,#1f93ff,#f04ec0);color:#fff;border-radius:10px;padding:8px 12px;" +
+    "display:none;align-items:stretch;position:fixed;z-index:" + Z +
+      ";background:linear-gradient(135deg,#1f93ff,#f04ec0);color:#fff;border-radius:10px;overflow:hidden;" +
       "font:700 12px Inter,system-ui,sans-serif;cursor:pointer;box-shadow:0 6px 20px -6px rgba(31,147,255,.7);user-select:none"
   );
   // A label span (status text updates here) + a ✕ to dismiss the button so it
   // never blocks the player's own controls on an embed we can't escape.
-  const lbl = el("span", "display:inline-flex;align-items:center;gap:6px", '<span style="font-size:15px;line-height:1">⤓</span> Download');
+  const lbl = el("span", "display:inline-flex;align-items:center;gap:6px;padding:8px 10px 8px 12px", '<span style="font-size:15px;line-height:1">⤓</span> Download');
   lbl.className = "dm-lbl";
-  const quality = el("span", "display:none;padding-left:7px;border-left:1px solid rgba(255,255,255,.4);font-size:11px;line-height:1", "Quality ▾");
+  lbl.onclick = trustedClick(onClick);
+  const quality = el("span", "display:none;align-items:center;padding:8px;border-left:1px solid rgba(255,255,255,.4);font-size:11px;line-height:1", "Quality ▾");
   quality.className = "dm-quality";
   quality.title = "Choose video quality";
-  quality.onclick = (e) => { e.stopPropagation(); e.preventDefault(); openMenu(); };
-  const x = el("span", "padding-left:7px;border-left:1px solid rgba(255,255,255,.4);opacity:.9;font-size:13px;line-height:1", "✕");
+  quality.onclick = trustedClick(openMenu);
+  const x = el("span", "display:inline-flex;align-items:center;justify-content:center;min-width:34px;border-left:1px solid rgba(255,255,255,.4);opacity:.9;font-size:13px;line-height:1", "✕");
   x.title = "Hide (lets you use the player's controls)";
-  x.onclick = (e) => { e.stopPropagation(); e.preventDefault(); dismissBtn(); };
+  x.onclick = trustedClick(dismissBtn);
   btn.appendChild(lbl);
   btn.appendChild(quality);
   btn.appendChild(x);
   btn.onmouseenter = () => clearTimeout(hideT);
   btn.onmouseleave = scheduleHide;
-  btn.onclick = onClick;
 
   menu = el(
     "div",
@@ -344,10 +348,24 @@ function build() {
   document.body.appendChild(menu);
 }
 
+// The button lives in the page's DOM, so page scripts could "click" it. Only act
+// on clicks the browser attributes to the person.
+function trustedClick(action) {
+  return (e) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (e.isTrusted) action();
+  };
+}
+
+function isDismissed(media) {
+  return dismissed.get(media) === location.href;
+}
+
 function showFor(v) {
   build();
   if (menuOpen) { clearTimeout(hideT); return; } // keep an already-open menu intact
-  if (v === suppressed) return; // user dismissed the button for this media
+  if (isDismissed(v)) return; // user closed the button for this media
   target = v;
   menu.style.display = "none";
   setLabel('<span style="font-size:15px;line-height:1">⤓</span> Download');
@@ -378,9 +396,10 @@ function scheduleHide() {
 }
 // The ✕ on the button: hide it so the user can reach the player's own controls
 // underneath (which we can't move out from under on a cross-origin embed). It
-// comes back when the pointer leaves the media and returns.
+// stays away for this media until the page address changes; the right-click menu
+// still offers the download.
 function dismissBtn() {
-  suppressed = target;
+  if (target) dismissed.set(target, location.href);
   menuOpen = false;
   detachDismiss();
   clearTimeout(hideT);
@@ -415,7 +434,11 @@ function handleMediaResult(res) {
 
 function showCandidateChooser(result) {
   build();
-  if (target) showFor(target);
+  // Asking again (from the right-click menu) brings a closed button back.
+  if (target) {
+    dismissed.delete(target);
+    showFor(target);
+  }
   pendingMediaBundle = result.bundle;
   menuOpen = true;
   clearTimeout(hideT);
@@ -436,7 +459,7 @@ function showCandidateChooser(result) {
     );
     row.onmouseenter = () => (row.style.background = "rgba(31,147,255,.2)");
     row.onmouseleave = () => (row.style.background = "transparent");
-    row.onclick = () => pickMediaCandidate(choice.index);
+    row.onclick = trustedClick(() => pickMediaCandidate(choice.index));
     menu.appendChild(row);
   });
   placeMenu();
@@ -593,7 +616,7 @@ function render(formats, title) {
     );
     row.onmouseenter = () => (row.style.background = "rgba(31,147,255,.2)");
     row.onmouseleave = () => (row.style.background = "transparent");
-    row.onclick = () => pick(f.selector, f.label);
+    row.onclick = trustedClick(() => pick(f.selector, f.label));
     menu.appendChild(row);
   });
 }
@@ -646,7 +669,7 @@ function revealPlayingMedia(root) {
     if (nestedRoot !== root && nestedRoot.host) observeMediaRoot(nestedRoot);
   }
   const items = MediaDom.queryAll(root, MediaDom.MEDIA_SELECTOR, 128);
-  const playable = items.filter((media) => !media.paused && !media.ended && media.readyState >= 2 && worthy(media) && media !== suppressed);
+  const playable = items.filter((media) => !media.paused && !media.ended && media.readyState >= 2 && worthy(media) && !isDismissed(media));
   playable.forEach((media) => {
     observeMedia(media, "playing");
   });
@@ -705,7 +728,7 @@ document.addEventListener(
 document.addEventListener(
   "mouseout",
   (e) => {
-    if (MediaDom.mediaFromEvent(e, document, () => true)) { suppressed = null; scheduleHide(); }
+    if (MediaDom.mediaFromEvent(e, document, () => true)) scheduleHide();
   },
   true
 );
@@ -713,7 +736,7 @@ document.addEventListener(
 // let it fade if you don't reach for it.
 function onMediaPlaying(e) {
   const v = MediaDom.mediaFromEvent(e, document, () => true);
-  if (!v || !worthy(v) || v === suppressed) return;
+  if (!v || !worthy(v) || isDismissed(v)) return;
   observeMedia(v, "playing");
   clearTimeout(hideT);
   showFor(v);
