@@ -268,11 +268,9 @@ pub(crate) fn start_watcher(runtime: WatcherRuntime) {
                                     .filter(|hash| !hash.is_empty())
                             {
                                 let attempt = {
-                                    let mut attempts = retries()
-                                        .lock()
-                                        .unwrap_or_else(|error| error.into_inner());
-                                    let attempt =
-                                        attempts.entry(format!("bt:{hash}")).or_insert(0);
+                                    let mut attempts =
+                                        retries().lock().unwrap_or_else(|error| error.into_inner());
+                                    let attempt = attempts.entry(format!("bt:{hash}")).or_insert(0);
                                     *attempt += 1;
                                     *attempt
                                 };
@@ -291,8 +289,7 @@ pub(crate) fn start_watcher(runtime: WatcherRuntime) {
                                     let mut magnet = format!("magnet:?xt=urn:btih:{hash}");
                                     for tracker in &trackers {
                                         magnet.push_str("&tr=");
-                                        magnet
-                                            .push_str(&crate::percent_encode_component(tracker));
+                                        magnet.push_str(&crate::percent_encode_component(tracker));
                                     }
                                     let dir = task
                                         .get("dir")

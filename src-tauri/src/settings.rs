@@ -12,7 +12,10 @@ pub(crate) fn real_home_dir() -> Option<PathBuf> {
         .get_or_init(|| {
             let uid = Command::new("id").arg("-u").output().ok()?;
             let uid = String::from_utf8_lossy(&uid.stdout).trim().to_string();
-            let passwd = Command::new("getent").args(["passwd", &uid]).output().ok()?;
+            let passwd = Command::new("getent")
+                .args(["passwd", &uid])
+                .output()
+                .ok()?;
             String::from_utf8_lossy(&passwd.stdout)
                 .trim()
                 .split(':')
@@ -34,8 +37,14 @@ pub(crate) fn snap_home_env_overrides() -> Vec<(&'static str, String)> {
     };
     vec![
         ("HOME", home.display().to_string()),
-        ("XDG_CONFIG_HOME", home.join(".config").display().to_string()),
-        ("XDG_DATA_HOME", home.join(".local/share").display().to_string()),
+        (
+            "XDG_CONFIG_HOME",
+            home.join(".config").display().to_string(),
+        ),
+        (
+            "XDG_DATA_HOME",
+            home.join(".local/share").display().to_string(),
+        ),
         ("XDG_CACHE_HOME", home.join(".cache").display().to_string()),
     ]
 }
@@ -110,6 +119,7 @@ pub(crate) fn acquire_single_instance_lock() -> bool {
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .open(state_dir().join(".downman.lock"))
     else {
         return true;

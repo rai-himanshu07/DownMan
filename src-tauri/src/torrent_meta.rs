@@ -270,7 +270,8 @@ mod tests {
 
     #[test]
     fn magnet_hash_extraction() {
-        let magnet = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=My+File&tr=udp://x";
+        let magnet =
+            "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=My+File&tr=udp://x";
         assert_eq!(
             magnet_info_hash(magnet),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string())
