@@ -1,5 +1,5 @@
 use crate::{
-    download_categories::category_of,
+    file_naming::{unique_out, unreserve},
     history::{history_path, update_history},
     url_utils::url_filename,
 };
@@ -15,23 +15,6 @@ static NO_ORGANIZE: OnceCell<Mutex<HashSet<String>>> = OnceCell::new();
 
 pub(crate) fn no_organize() -> &'static Mutex<HashSet<String>> {
     NO_ORGANIZE.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-pub(crate) fn organize_file(path: &str) -> Result<String, String> {
-    let source = PathBuf::from(path);
-    let name = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file")
-        .to_string();
-    let destination_dir = category_of(&name).1;
-    std::fs::create_dir_all(&destination_dir).ok();
-    let destination = destination_dir.join(&name);
-    if source != destination && source.exists() && std::fs::rename(&source, &destination).is_err() {
-        std::fs::copy(&source, &destination).map_err(|error| error.to_string())?;
-        std::fs::remove_file(&source).ok();
-    }
-    Ok(destination.display().to_string())
 }
 
 pub(crate) fn retry_filename(task: &Value, url: &str) -> String {
@@ -181,20 +164,63 @@ pub(crate) fn delete_task_files(task: &Value) {
     }
 }
 
-#[tauri::command]
-pub(crate) fn rename_file(gid: String, new_name: String) -> Result<String, String> {
+/// Rename within the same folder. Never replaces something already there.
+fn rename_path(source: &Path, new_name: &str) -> Result<PathBuf, String> {
     let new_name = new_name.trim();
-    if new_name.is_empty() || new_name.contains('/') {
+    if new_name.is_empty() || new_name == "." || new_name == ".." || new_name.contains('/') {
         return Err("invalid name".into());
     }
-    let old = history_path(&gid).ok_or("not found")?;
-    let source = PathBuf::from(&old);
-    let parent = source.parent().ok_or("no parent")?;
-    let destination = parent.join(new_name);
-    std::fs::rename(&source, &destination).map_err(|error| error.to_string())?;
-    let new_path = destination.display().to_string();
-    let updated_path = new_path.clone();
-    update_history(&gid, move |record| {
+    let destination = source.parent().ok_or("no parent")?.join(new_name);
+    if destination == source {
+        return Ok(destination);
+    }
+    if destination.symlink_metadata().is_ok() {
+        return Err(format!("\"{new_name}\" already exists in that folder"));
+    }
+    std::fs::rename(source, &destination).map_err(|error| error.to_string())?;
+    Ok(destination)
+}
+
+/// Move into another folder, adding " (1)" and so on rather than replacing a file.
+fn move_path(source: &Path, new_dir: &Path) -> Result<PathBuf, String> {
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("no name")?;
+    if !source.exists() {
+        return Err("the file is no longer there".into());
+    }
+    std::fs::create_dir_all(new_dir)
+        .map_err(|error| format!("could not create the folder: {error}"))?;
+    let already_there = source.parent().and_then(|parent| parent.canonicalize().ok())
+        == new_dir.canonicalize().ok();
+    if already_there {
+        return Ok(source.to_path_buf());
+    }
+    let destination = new_dir.join(unique_out(new_dir, name));
+    let moved = transfer_file(source, &destination);
+    unreserve(&destination.display().to_string());
+    moved.map(|()| destination)
+}
+
+/// `destination` must not exist. A failed cross-disk move leaves only the original.
+fn transfer_file(source: &Path, destination: &Path) -> Result<(), String> {
+    if std::fs::rename(source, destination).is_ok() {
+        return Ok(());
+    }
+    if let Err(error) = std::fs::copy(source, destination) {
+        let _ = std::fs::remove_file(destination);
+        return Err(error.to_string());
+    }
+    if let Err(error) = std::fs::remove_file(source) {
+        let _ = std::fs::remove_file(destination);
+        return Err(format!("could not remove the original: {error}"));
+    }
+    Ok(())
+}
+
+fn record_new_path(gid: &str, new_path: String) {
+    update_history(gid, move |record| {
         let length = record
             .get("files")
             .and_then(|files| files.get(0))
@@ -207,8 +233,15 @@ pub(crate) fn rename_file(gid: String, new_name: String) -> Result<String, Strin
             .and_then(|file| file.get("uris"))
             .cloned()
             .unwrap_or(json!([]));
-        record["files"] = json!([{ "path": updated_path, "length": length, "uris": uris }]);
+        record["files"] = json!([{ "path": new_path, "length": length, "uris": uris }]);
     });
+}
+
+#[tauri::command]
+pub(crate) fn rename_file(gid: String, new_name: String) -> Result<String, String> {
+    let old = history_path(&gid).ok_or("not found")?;
+    let new_path = rename_path(Path::new(&old), &new_name)?.display().to_string();
+    record_new_path(&gid, new_path.clone());
     Ok(new_path)
 }
 
@@ -219,30 +252,62 @@ pub(crate) fn move_file(gid: String, new_dir: String) -> Result<String, String> 
         return Err("no folder".into());
     }
     let old = history_path(&gid).ok_or("not found")?;
-    let source = PathBuf::from(&old);
-    let name = source.file_name().ok_or("no name")?;
-    std::fs::create_dir_all(new_dir).ok();
-    let destination = Path::new(new_dir).join(name);
-    if std::fs::rename(&source, &destination).is_err() {
-        std::fs::copy(&source, &destination).map_err(|error| error.to_string())?;
-        std::fs::remove_file(&source).ok();
-    }
-    let new_path = destination.display().to_string();
-    let updated_path = new_path.clone();
-    update_history(&gid, move |record| {
-        let length = record
-            .get("files")
-            .and_then(|files| files.get(0))
-            .and_then(|file| file.get("length"))
-            .cloned()
-            .unwrap_or(json!("0"));
-        let uris = record
-            .get("files")
-            .and_then(|files| files.get(0))
-            .and_then(|file| file.get("uris"))
-            .cloned()
-            .unwrap_or(json!([]));
-        record["files"] = json!([{ "path": updated_path, "length": length, "uris": uris }]);
-    });
+    let new_path = move_path(Path::new(&old), Path::new(new_dir))?
+        .display()
+        .to_string();
+    record_new_path(&gid, new_path.clone());
     Ok(new_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("downman-files-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(directory.join("other")).unwrap();
+        directory
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn rename_refuses_to_replace_an_existing_file() {
+        let directory = scratch("rename");
+        let source = directory.join("a.txt");
+        std::fs::write(&source, "a").unwrap();
+        std::fs::write(directory.join("b.txt"), "b").unwrap();
+
+        assert!(rename_path(&source, "b.txt").is_err());
+        assert!(rename_path(&source, "..").is_err());
+        assert_eq!(read(&source), "a");
+        assert_eq!(read(&directory.join("b.txt")), "b");
+
+        assert_eq!(rename_path(&source, "a.txt").unwrap(), source);
+        let renamed = rename_path(&source, "c.txt").unwrap();
+        assert_eq!(read(&renamed), "a");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn move_keeps_both_files_when_the_name_is_taken() {
+        let directory = scratch("move");
+        let source = directory.join("a.txt");
+        std::fs::write(&source, "new").unwrap();
+        std::fs::write(directory.join("other/a.txt"), "old").unwrap();
+
+        assert_eq!(move_path(&source, &directory).unwrap(), source);
+
+        let moved = move_path(&source, &directory.join("other")).unwrap();
+        assert_ne!(moved, directory.join("other/a.txt"));
+        assert_eq!(read(&moved), "new");
+        assert_eq!(read(&directory.join("other/a.txt")), "old");
+        assert!(!source.exists());
+        assert!(move_path(&source, &directory).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

@@ -86,7 +86,7 @@ use completion_watcher::WatcherRuntime;
 use download_categories::{category_auto_capture_additions, default_categories};
 use download_categories::{category_of, get_categories, load_categories, set_categories};
 use download_files::{
-    clear_download_cache, delete_task_files, is_gone, move_file, no_organize, organize_file,
+    clear_download_cache, delete_task_files, is_gone, move_file, no_organize,
     rename_file, retry_filename,
 };
 #[cfg(test)]
@@ -2674,25 +2674,6 @@ async fn resume_all() -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn organize(gid: String) -> Result<String, String> {
-    let st = client()?
-        .tell_status(&gid)
-        .await
-        .map_err(|e| e.to_string())?;
-    let path = st
-        .get("files")
-        .and_then(|f| f.get(0))
-        .and_then(|f| f.get("path"))
-        .and_then(|p| p.as_str())
-        .unwrap_or("")
-        .to_string();
-    if path.is_empty() {
-        return Err("no path".into());
-    }
-    organize_file(&path)
-}
-
-#[tauri::command]
 fn grab_hls(url: String, name: String) -> Result<(), String> {
     let out = download_dir().join("Video");
     std::fs::create_dir_all(&out).ok();
@@ -4712,7 +4693,6 @@ pub fn run() {
             resume_all,
             remove,
             snapshot,
-            organize,
             grab_hls,
             grab_site,
             redownload,

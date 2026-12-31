@@ -479,7 +479,6 @@ export const api = {
   pauseAll: () => invoke("pause_all"),
   resumeAll: () => invoke("resume_all"),
   remove: (gid: string) => invoke("remove", { gid }),
-  organize: (gid: string) => invoke<string>("organize", { gid }),
   grabHls: (url: string, name: string) => invoke("grab_hls", { url, name }),
   snapshot: () => invoke<Snapshot>("snapshot"),
   lifetimeStats: () => invoke<LifetimeStats>("lifetime_stats"),

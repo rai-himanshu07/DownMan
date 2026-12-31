@@ -80,14 +80,14 @@ export default function DownloadCard({ t }: { t: Aria2Task }) {
 
   function doRename() {
     const n = renameVal.trim();
-    if (n) api.renameFile(t.gid, n).catch(() => {});
+    if (n) api.renameFile(t.gid, n).catch((e) => toast.error("Rename failed", String(e)));
     setRenaming(false);
   }
 
   async function doMove() {
     setMenuOpen(false);
     const d = await api.pickFolder().catch(() => null);
-    if (d) api.moveFile(t.gid, d).catch(() => {});
+    if (d) api.moveFile(t.gid, d).then((path) => toast.success("File moved", path)).catch((e) => toast.error("Move failed", String(e)));
   }
 
   function openAt(x: number, y: number) {
